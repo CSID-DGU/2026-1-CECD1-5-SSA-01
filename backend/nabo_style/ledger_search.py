@@ -61,7 +61,15 @@ def expand(query: str) -> tuple[list[str], list[str]]:
     return core, [e for e in dict.fromkeys(extra) if e not in core]
 
 
-def search(query: str, cutoff: str, *, limit: int = 20, exclude_bill: str | None = None) -> tuple[list[dict], dict]:
+def _series(r: dict) -> str:
+    """같은 공식 통계의 시점별 행(id가 '지표:시점')은 한 계열, 나머지 행은 저마다 따로."""
+    ind = r.get("indicator") or ""
+    return ind if ind and r["id"].startswith(ind + ":") and r["id"].count(":") == ind.count(":") + 1 else r["id"]
+
+
+def search(query: str, cutoff: str, *, limit: int = 20, exclude_bill: str | None = None,
+           latest_only: bool = False) -> tuple[list[dict], dict]:
+    """latest_only면 계열마다 발의일(cutoff) 전에 공개된 가장 최신 행 하나만(지난 연도 행이 자리를 차지하지 않게)."""
     core, extra = expand(query)
     if not core and not extra:
         return [], dict(core=[], extra=[])
@@ -86,8 +94,15 @@ def search(query: str, cutoff: str, *, limit: int = 20, exclude_bill: str | None
                 score += 2 if any(u in unit for u in PEOPLE_UNITS) else -3 if any(u in unit for u in MONEY_UNITS) else 0
             scored.append((score + (1.5 if official else 0) + (3 if curated else 0), r["published_at"], r))
     scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    newest = {}
+    if latest_only:
+        for _s, _p, r in scored:
+            k = _series(r)
+            if k not in newest or (r["published_at"], r["id"]) > (newest[k]["published_at"], newest[k]["id"]):
+                newest[k] = r
     seen, rows = set(), []
     for _s, _p, r in scored:
+        r = newest.get(_series(r), r)
         key = (clean_name(r["name"]), str(r["value"])[:60])
         if key in seen:
             continue

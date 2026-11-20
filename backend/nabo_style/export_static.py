@@ -14,8 +14,8 @@ import sys
 from pathlib import Path
 
 from backend.nabo_style.ai_pipeline import compute
-from backend.nabo_style.report import build
-from backend.nabo_style.web import RUNS, _load_run, _read, ai_case, ai_runs
+from backend.nabo_style.report import build, build_reply
+from backend.nabo_style.web import RUNS, _load_run, _read, ai_case, ai_runs, triage_case
 
 
 def export(out: Path) -> int:
@@ -29,9 +29,14 @@ def export(out: Path) -> int:
         (data / "run" / f"{rid}.json").write_text(json.dumps(_load_run(rid), ensure_ascii=False, default=str),
                                                   encoding="utf-8")
         saved = _read(RUNS / f"{rid}.json")
-        case = ai_case(compute(saved["state"], saved.get("overrides")))
-        case["ai"]["run_id"] = rid
-        html = build(case, saved["state"])
+        if saved["state"].get("kind") == "triage":
+            case = triage_case(saved["state"])
+            case["ai"]["run_id"] = rid
+            html = build_reply(case)
+        else:
+            case = ai_case(compute(saved["state"], saved.get("overrides")))
+            case["ai"]["run_id"] = rid
+            html = build(case, saved["state"])
         html = re.sub(r'<div class="bar">.*?</div>', "", html, flags=re.S)  # Word/print need the server or a browser tab
         (data / "report" / f"{rid}.html").write_text(html, encoding="utf-8")
         if (RUNS / f"{rid}.pdf").exists():

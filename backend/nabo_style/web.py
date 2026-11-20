@@ -10,6 +10,7 @@ before the bill was proposed.
   POST /api/nabo/ai/run {bill_no | pdf_b64, filename} → job id (GPT pipeline, ai_pipeline.py)
   GET /api/nabo/ai/job/{id}                → step events + normalised case when finished
   POST /api/nabo/ai/recompute {job|run_id, overrides} → recalculated case, no model call
+  POST /api/nabo/ai/edit {run_id, instruction} → AI가 초안을 고침(값은 다시 계산, 문장은 문단만) · /edit/undo 되돌리기
   GET /api/nabo/ai/samples · /api/nabo/ai/run/{run_id} → sample bills, saved runs for replay
 Run: python3 -m backend.nabo_style.web   (port NABO_WEB_PORT, default 8010)
 """
@@ -23,9 +24,9 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 
-from backend.nabo_style import ledger
+from backend.nabo_style import highlight, ledger
 from backend.nabo_style.reference_miner import ROOT
 from backend.nabo_style.support_payment import BILLS, estimate
 
@@ -220,32 +221,74 @@ SAMPLES = (("2200563", "민생회복지원금 지급 특별법안", "1인당 25�
 
 def _ai_tokens(spec: dict, sources: list[dict]) -> list[dict]:
     by_var = {s["name"]: s["id"] for s in sources}
-    amounts = {(g["amount"]["min"], g["amount"]["max"], g["amount"].get("times", 1)) for g in spec["groups"]}
+    amounts = {json.dumps([g["amount"]["min"], g["amount"]["max"], g["amount"].get("times", 1)], sort_keys=True)
+               for g in spec["groups"]}
     tokens: list[dict] = []
     for g in spec["groups"]:
-        sign = g["recipients"].get("sign", 1) if "ledger_id" in g["recipients"] else (
-            -1 if (g["recipients"].get("value") or 0) < 0 else 1)
+        v = g["recipients"].get("value") or 0
+        sign = g["recipients"].get("sign", 1) if "ledger_id" in g["recipients"] or "sign" in g["recipients"] else (
+            -1 if (min(v.values(), default=0) if isinstance(v, dict) else v) < 0 else 1)
         if tokens:
             tokens.append(dict(op="−" if sign < 0 else "+"))
         part = [dict(label=g["name"], source=by_var.get(f"{g['name']} 대상자 수"), abs=sign < 0)]
-        if g.get("rate"):
-            part += [dict(op="×"), dict(label="지급률", source=by_var.get(f"{g['name']} 지급률"))]
+        for var, sid in by_var.items():  # one token per ratio card ("<group> 비율 · <row name>")
+            if var.startswith(f"{g['name']} 비율 · ") or var == f"{g['name']} 지급률":
+                part += [dict(op="×"), dict(label=var.split(" · ", 1)[-1] if " · " in var else "지급률", source=sid)]
         if len(amounts) > 1:
             amt = by_var.get(f"1인당 지급액({g['name']})") or by_var.get("1인당 지급액")
             part += [dict(op="×"), dict(label="1인당 지급액", source=amt)]
-            if g["amount"].get("times", 1) > 1:
-                part += [dict(op="×"), dict(label=f"연 {g['amount']['times']}회", source=None)]
+            if isinstance(t := g["amount"].get("times", 1), dict):
+                part += [dict(op="×"), dict(label="1인당 연 이용 횟수", source=None)]
+            elif t > 1:
+                part += [dict(op="×"), dict(label=f"연 {t}회", source=None)]
         tokens += part
     if len(amounts) == 1:
-        times = next(iter(amounts))[2]
+        times = json.loads(next(iter(amounts)))[2]
         tokens = ([dict(op="(")] + tokens + [dict(op=")")] if len(spec["groups"]) > 1 else tokens)
         tokens += [dict(op="×"), dict(label="1인당 지급액", source=by_var.get("1인당 지급액"))]
-        if times > 1:
+        if isinstance(times, dict):
+            tokens += [dict(op="×"), dict(label="1인당 연 이용 횟수", source=None)]
+        elif times > 1:
             tokens += [dict(op="×"), dict(label=f"연 {times}회", source=None)]
     years = spec["payment_years"]
     if len(years) > 1:
         tokens += [dict(op="×"), dict(label=f"{years[0]}~{years[-1]}년", source=None)]
     return tokens
+
+
+def _link(doc: str, quote: str, page: int | None = None) -> str:
+    q = dict(doc=doc, q=quote) | ({"page": str(page)} if page else {})
+    return "/api/nabo/highlight?" + urlencode(q)
+
+
+def _highlight_link(card: dict) -> str | None:
+    """Where the reviewer sees the cited number in its document: a precedent NABO reply or the bill itself."""
+    quote = (card.get("quote") or "").strip()
+    if not quote:
+        return None
+    if loc := highlight.locate(card.get("source") or ""):
+        return _link(f"precedent:{loc['bill']}:{loc['kind']}", quote, loc["page"])
+    if card.get("grade", "").startswith("법안 명시") or (card.get("source") or "").startswith("원문 "):
+        return _link("run:{run}", quote)
+    return None
+
+
+def _with_run(case: dict, run_id: str) -> dict:
+    """Saved cases carry '{run}' in links to the bill PDF; fill in the run they belong to."""
+    fill = lambda link: link.replace("%7Brun%7D", run_id) if link else link  # noqa: E731
+    for s in case.get("sources", []):
+        s["highlight"] = fill(s.get("highlight"))
+    for c in case.get("clauses", []):
+        c["highlight"] = fill(c.get("highlight"))
+    return case
+
+
+FORMULA_TEXT = {
+    None: "지원금 = Σ(대상 그룹 인원 × 1인당 지급액 × 연간 지급횟수) × 지급연도",
+    "committee": "위원회 비용 = Σ(기구별 지급인원 × 회의 횟수 × 1인당 수당) × 추계연도 + 총액형 항목",
+    "lump": "총액형 비용 = Σ(기준 금액 × 수량 × 비율 × 연도별 증가) × 추계연도",
+    "method": "추계액 = Σ 기구별(방법 결정표의 방법: 수당 산식 · 결산·예산 준용 · 인건비 · 용역·시스템 단가) × 추계연도",
+}
 
 
 def ai_case(out: dict) -> dict:
@@ -259,6 +302,8 @@ def ai_case(out: dict) -> dict:
                                origin=card["source"], published_at=_date(card["source"]),
                                quote=card.get("quote"), url=card.get("url", ""), note=card.get("note", ""),
                                why=card.get("why", "")))
+    for s, card in zip(sources, result["evidence"]):
+        s["highlight"] = _highlight_link(card)
     cutoff = spec["cutoff"]
     for s in sources:
         if s["grade_key"] == "missing":
@@ -268,43 +313,193 @@ def ai_case(out: dict) -> dict:
         s["before_cutoff"] = (s["published_at"] <= cutoff) if s["published_at"] else None
     split = next((s["id"] for s in sources if s["name"] == "국가·지자체 분담비율"), None)
     scenarios = {name: dict(total=sc["total_won"], by_year={y: int(v) for y, v in sc["per_year_won"].items()},
-                            national=sc["national_won"], local=sc["local_won"], assumption=sc.get("assumption"))
+                            national=sc["national_won"], local=sc["local_won"], assumption=sc.get("assumption"),
+                            revenue=sc.get("revenue_won", 0),
+                            revenue_by_year={y: int(v) for y, v in (sc.get("revenue_per_year_won") or {}).items()})
                  for name, sc in result["scenarios"].items()}
     ours = next(iter(scenarios.values()))["total"]
     ans = answer_for(ident["bill_no"]) if ident["bill_no"] else None
-    design = state["design"]
+    design = state.get("design") or {}
     return dict(
-        id=f"ai:{ident['bill_no'] or 'upload'}", label=ident.get("title") or _meta(ident["bill_no"]).get("bill_name") or design["bill_title"], sub="AI 파이프라인 실행",
-        blind=dict(nabo_style=f"GPT({state['model']})가 이 의안 추계서를 보지 않고 실행", erce="—"),
+        id=f"ai:{ident['bill_no'] or 'upload'}", label=ident.get("title") or _meta(ident["bill_no"]).get("bill_name") or design.get("bill_title", ""), sub="AI 파이프라인 실행",
+        blind=dict(nabo_style=f"AI({state['model']})가 이 의안 추계서를 보지 않고 실행", erce="—"),
         bill=dict(no=ident["bill_no"] or "업로드",
-                  title=ident.get("title") or _meta(ident["bill_no"]).get("bill_name") or design["bill_title"],
+                  title=ident.get("title") or _meta(ident["bill_no"]).get("bill_name") or design.get("bill_title", ""),
                   proposer=ident.get("proposer"), propose_date=cutoff, committee=ident.get("committee")),
-        clauses=[dict(id=c["id"], quote=c["quote"], verified=True, page=c.get("page"), role=next(
-            (d["role"] for d in design["clauses"] if d["id"] == c["id"]), None)) for c in result["clauses"]],
+        clauses=[dict(id=c["id"], quote=c["quote"], verified=True, page=c.get("page"),
+                      highlight=_link("run:{run}", c["quote"], c.get("page")), role=next(
+            (d["role"] for d in design.get("clauses", []) if d["id"] == c["id"]), None)) for c in result["clauses"]],
         not_estimated=[dict(item=e["item"], reason=e["reason"]) for e in result["excluded"]],
-        formula=dict(text="지원금 = Σ(대상 그룹 인원 × 1인당 지급액 × 연간 지급횟수) × 지급연도",
-                     tokens=_ai_tokens(spec, sources), split_source=split),
+        formula=dict(text=FORMULA_TEXT.get(state.get("kind"), FORMULA_TEXT[None]),
+                     tokens=_ai_tokens(spec, sources) if spec.get("groups") else [], split_source=split),
         sources=sources, scenarios=scenarios, cutoff=cutoff, erce=None,
         answer=(dict(no=ans.get("no", "NABO 추계서"), reply=ans.get("reply", ""), scenarios={"기본": ans["total"]},
                      by_year=ans.get("by_year", {}), error_pct=(ours - ans["total"]) / ans["total"] * 100,
                      formula=ans.get("formula"), quote=ans.get("quote"), split=ans.get("split"),
                      judgement_match=None, gap=None) if ans else None),
-        ai=dict(summary=design["summary"], payment_years_why=design["payment_years_why"], checks=out["checks"],
+        kind="estimate", reply=_with_docs(state.get("decision"), state["ident"]["bill_no"], cutoff), support=_support(state, result),
+        basis=_basis(state),
+        ai=dict(summary=design.get("summary", ""), payment_years_why=design.get("payment_years_why", ""), checks=out["checks"],
                 needs_input=out["needs_input"], overrides=out.get("overrides", {}), model=state["model"],
-                status=out["status"]))
+                status=out["status"], missing_factors=out.get("missing_factors", []),
+                data_requests=out.get("data_requests", []), editable=out.get("editable", [])))
+
+
+# documents a reviewer can open for a precedent bill: the bill itself and NABO's reply to it
+PRECEDENT_FILES = {"bill_text": "의안 원문", "cost_estimate": "NABO 비용추계서", "non_attachment": "NABO 미첨부 사유서"}
+
+
+def _precedent_path(bill_no: str, kind: str):
+    from backend.nabo_style.ai_pipeline import TRIAGE_BILLS
+    if not re.fullmatch(r"\d{7}", bill_no or "") or kind not in PRECEDENT_FILES:
+        return None
+    return next((d / bill_no / f"{kind}.pdf" for d in (BILLS, TRIAGE_BILLS) if (d / bill_no / f"{kind}.pdf").exists()), None)
+
+
+def _bill_docs(bill_no: str) -> dict:
+    """Files and the 의안정보시스템 page for a precedent, so the reviewer can check the decision it set."""
+    from backend.nabo_style.ai_pipeline import TRIAGE_BILLS
+    meta = next((d / bill_no / "metadata.json" for d in (BILLS, TRIAGE_BILLS) if (d / bill_no / "metadata.json").exists()), None)
+    bill_id = _read(meta).get("bill_id") if meta else None
+    return dict(files=[dict(kind=k, label=v, url=f"/api/nabo/precedent/{bill_no}/{k}")
+                       for k, v in PRECEDENT_FILES.items() if _precedent_path(bill_no, k)],
+                link=f"https://likms.assembly.go.kr/bill/billDetail.do?billId={bill_id}" if bill_id else None)
+
+
+def _book_rules(own: str, cutoff: str) -> dict[str, dict]:
+    """Guidebook card sections exactly as the AI read them for this bill (guidebook._card_sections):
+    only replies before the proposal date, and rules that used this bill's own answer dropped."""
+    from backend.nabo_style import guidebook
+    if not cutoff or not guidebook.CARDS.exists():
+        return {}
+    out = {}
+    for ch in _read(guidebook.CARDS)["chapters"]:
+        for s in ch["sections"]:
+            kept = [dict(r, cases=[c for c in r["cases"] if c["reply"] < cutoff]) for r in s["rules"]
+                    if not any(c["bill_no"] == own for c in r["cases"])]
+            if kept := [r for r in kept if r["cases"]]:
+                out[s["id"]] = dict(title=s["title"], rules=kept)
+    return out
+
+
+def _cited_rules(basis: str, book: dict[str, dict], docs) -> list[dict]:
+    """Guidebook rules named in the AI's reasoning, each with the answer-key bills it was built from.
+
+    The AI never sees those bill numbers (rules are written without them); the code finds the rule by its
+    section id and number ('1번', '1·3번', '2번째', '마지막') or, failing that, its quoted wording. A section named
+    without either is listed by name only. Rules keep their cases per bill, so the clause is found in the linked reply.
+    """
+    hits = []
+    for sid in sorted(book, key=len, reverse=True):  # longest first so a section id never matches inside a longer one
+        for m in re.finditer(re.escape(sid) + r"(?![\w.])", basis):
+            if not any(a <= m.start() < b for a, b, _ in hits):
+                hits.append((m.start(), m.end(), sid))
+    hits.sort()
+    flat = lambda t: re.sub(r"\s+", "", t)[:12]  # noqa: E731
+    out, seen = [], set()
+    for i, (_, end, sid) in enumerate(hits):
+        rules = book[sid]["rules"]
+        near = basis[end:hits[i + 1][0] if i + 1 < len(hits) else len(basis)][:80]
+        if m := re.search(r"(\d+(?:\s*[·,]\s*\d+)*)\s*번", near[:30]):
+            nos = [int(n) for n in re.findall(r"\d+", m.group(1))]
+        elif "마지막" in near[:30]:
+            nos = [len(rules)]
+        else:
+            quoted = re.search(r"['‘\"“]([^'’\"”]{8,})", near)
+            nos = [k + 1 for k, r in enumerate(rules) if quoted and flat(r["if"]) == flat(quoted.group(1))]
+        if not nos:  # named without a rule (often 'that section does not apply'): list the section, not its cases
+            if (sid, 0) not in seen:
+                seen.add((sid, 0))
+                out.append(dict(section=sid, section_title=book[sid]["title"], no=0, rules=len(rules), cases=[]))
+            continue
+        for no in nos:
+            if 1 <= no <= len(rules) and (sid, no) not in seen:
+                seen.add((sid, no))
+                r = rules[no - 1]
+                out.append(dict(section=sid, section_title=book[sid]["title"], no=no, then=r["then"],
+                                cases=[dict(c, **_case_meta(c["bill_no"]), **docs(c["bill_no"])) for c in r["cases"]],
+                                **{"if": r["if"]}))
+    return out
+
+
+def _case_meta(bill_no: str) -> dict:
+    """Name and NABO reply type of an answer-key bill (cost-estimate or triage corpus)."""
+    from backend.nabo_style.ai_pipeline import TRIAGE_BILLS
+    meta = next((_read(d / bill_no / "metadata.json") for d in (BILLS, TRIAGE_BILLS) if (d / bill_no / "metadata.json").exists()), {})
+    return dict(bill_name=meta.get("bill_name", ""), label=meta.get("label", ""))
+
+
+def _with_docs(decision: dict | None, own: str = "", cutoff: str = "") -> dict | None:
+    """Attach documents to every precedent the reply cites (saved runs keep only bill numbers).
+
+    The bill under review is never linked: its own NABO reply is the answer being drafted.
+    """
+    if not decision:
+        return decision
+    seen: dict[str, dict] = {}
+    docs = lambda b: seen.setdefault(b, _bill_docs(b))  # noqa: E731
+    book = _book_rules(own, cutoff)
+    out = dict(decision, precedents=[dict(p, **docs(p["bill_no"])) for p in decision.get("precedents", [])])
+    linked = lambda p: dict(p, **docs(p["bill_no"]), split=[dict(x, **docs(x["bill_no"])) for x in p.get("split", [])])  # noqa: E731
+    out["factors"] = [dict(f, precedent=linked(f["precedent"]) if f.get("precedent") else None,
+                           cited=[dict(bill_no=b, **docs(b)) for b in dict.fromkeys(re.findall(r"(?<!\d)22\d{5}(?!\d)", f.get("basis") or "")) if b != own],
+                           cases=[dict(c, **docs(c["bill_no"])) for c in f.get("cases") or [] if c["bill_no"] != own],
+                           guide=_cited_rules(f.get("basis") or "", book, docs))
+                      for f in decision.get("factors", [])]
+    out["others"] = [dict(o, cases=[dict(c, **docs(c["bill_no"])) for c in o.get("cases") or [] if c["bill_no"] != own])
+                     for o in decision.get("others", [])]
+    return out
+
+
+def _support(state: dict, result: dict | None = None) -> dict:
+    """가이드북 경로의 판정 근거: 방법 결정표(기구·방법·부담), 사실 확인 표, 3호·1호 요인의 '추계한다면' 참고 금액."""
+    from backend.nabo_style import method
+    m = state.get("method")
+    rows = (method.bodies(m, alt=False) + method.bodies(m, alt=True)) if m else []
+    alts = (result or {}).get("alternatives") or state.get("alternatives") or []
+    return dict(bodies=rows, facts=state.get("facts") or [],
+                alternatives=[{k: a.get(k) for k in ("clause_id", "title", "decision", "reason", "total_won", "per_year_won")}
+                              for a in alts])
+
+
+def _basis(state: dict) -> dict:
+    """화면에 보일 22대 근거: 판단마다 가장 비슷한 선례, 위원회 값마다 같은 류의 위원회가 쓴 방식·건수·사례."""
+    return dict(precedents=[f for f in state.get("precedent_basis") or [] if f.get("picks")],
+                practice=state.get("committee_practice") or [], cash=(state.get("cash_basis") or {}).get("items") or [])
+
+
+def triage_case(state: dict) -> dict:
+    """A bill the pipeline stopped at the reply-type decision (no calculation)."""
+    from backend.nabo_style.triage import actual_reply
+    ident, d = state["ident"], state["decision"]
+    title = ident.get("title") or _meta(ident["bill_no"]).get("bill_name") or ""
+    return dict(kind="triage", id=f"ai:{ident['bill_no'] or 'upload'}", cutoff=state["cutoff"],
+                bill=dict(no=ident["bill_no"] or "업로드", title=title, proposer=ident.get("proposer"),
+                          propose_date=state["cutoff"], committee=ident.get("committee")),
+                reply=_with_docs(d, ident["bill_no"], state["cutoff"]), summary=state["triage"]["summary"], unsupported=state.get("unsupported"),
+                actual=actual_reply(ident["bill_no"]) if ident["bill_no"] else None, support=_support(state), basis=_basis(state),
+                ai=dict(model=state["model"], status="triaged"))
 
 
 def _summary(out: dict) -> dict:
+    if out["state"].get("kind") == "triage":
+        d = out["state"]["decision"]
+        return dict(kind=d["kind"], label=d["label"], total=None, upper=None, years=[], status="triaged", needs=0,
+                    unsupported=bool(out["state"].get("unsupported")))
     scen = out["result"]["scenarios"]
     first = next(iter(scen.values()))
-    return dict(total=first["total_won"], upper=scen["상한"]["total_won"] if "상한" in scen else None,
-                years=sorted(first["per_year_won"]), status=out["status"], needs=len(out["needs_input"]))
+    return dict(kind="비용추계서", label="비용추계서", total=first["total_won"],
+                upper=scen["상한"]["total_won"] if "상한" in scen else None,
+                years=sorted(first["per_year_won"]), status=out["status"], needs=sum(not n.get("done") for n in out["needs_input"]))
 
 
 def _save_run(out: dict, pdf: bytes | None = None) -> str:
     RUNS.mkdir(parents=True, exist_ok=True)
     run_id = f"{out['state']['ident']['bill_no'] or 'upload'}_{time.strftime('%Y%m%d-%H%M%S')}"
     keep = {k: out[k] for k in ("events", "state", "overrides", "filename") if k in out}
+    if out["state"].get("kind") in ("committee", "lump", "method"):
+        keep |= {k: out[k] for k in ("spec", "result", "checks", "needs_input", "data_requests", "missing_factors", "status")
+                 if k in out}
     keep["summary"] = _summary(out)
     (RUNS / f"{run_id}.json").write_text(json.dumps(dict(keep, created=time.strftime("%Y-%m-%d %H:%M")),
                                                     ensure_ascii=False, default=str), encoding="utf-8")
@@ -329,8 +524,9 @@ def _start_job(pdf: bytes, filename: str) -> str:
                 job.update(status=out["status"], error=out.get("reason") or "; ".join(out.get("problems", [])))
                 return
             run_id = _save_run(out, pdf)
-            case = ai_case(out)
+            case = triage_case(out["state"]) if out["state"].get("kind") == "triage" else ai_case(out)
             case["ai"]["run_id"] = run_id
+            _with_run(case, run_id)
             job.update(out=out, case=case, run_id=run_id, status=out["status"])
         except Exception as exc:  # noqa: BLE001 — shown on the page
             job.update(status="error", error=f"{type(exc).__name__}: {exc}")
@@ -342,11 +538,50 @@ def _start_job(pdf: bytes, filename: str) -> str:
 def _load_run(run_id: str) -> dict:
     from backend.nabo_style.ai_pipeline import compute
     saved = _read(RUNS / f"{run_id}.json")
-    out = compute(saved["state"], saved.get("overrides"))
-    case = ai_case(out)
+    if saved["state"].get("kind") == "triage":
+        case = triage_case(saved["state"])
+    elif "result" in saved:
+        if saved["state"].get("kind") == "method" and "editable" not in saved:  # 칸 고치기 기능 이전에 저장된 실행
+            from backend.nabo_style import ai_pipeline as ap
+            st = saved["state"]
+            saved["editable"] = ap._editable(*ap._edited(st.get("design"), st.get("lump"), saved.get("overrides") or {}))
+        case = ai_case(saved)
+    else:
+        case = ai_case(compute(saved["state"], saved.get("overrides")))
     case["ai"]["run_id"] = run_id
+    case["ai"]["edits"] = [{k: e[k] for k in ("no", "at", "instruction", "reply", "applied", "warnings")}
+                           for e in saved.get("draft_edits") or []]
+    _with_run(case, run_id)
     return dict(events=saved["events"], case=case, run_id=run_id, created=saved.get("created"),
                 reconstructed=saved.get("reconstructed", False))
+
+
+def save_overrides(run_id: str, overrides: dict) -> dict:
+    """고친 값으로 다시 계산해 실행 파일에 저장(화면 칸 고치기·AI 수정이 같이 쓴다)."""
+    from backend.nabo_style.ai_pipeline import compute
+    saved = _read(RUNS / f"{run_id}.json")
+    out = compute(saved["state"], overrides)
+    saved.update(overrides=overrides, summary=_summary(out))
+    if "result" in saved:  # 위원회·총액형은 계산 결과를 저장해 두므로 고친 값의 결과로 바꿔 둔다
+        saved.update({k: out[k] for k in ("spec", "result", "checks", "needs_input", "data_requests",
+                                          "missing_factors", "status", "editable") if k in out})
+    (RUNS / f"{run_id}.json").write_text(json.dumps(saved, ensure_ascii=False, default=str), encoding="utf-8")
+    return out
+
+
+def report_page(run_id: str) -> tuple[str, dict]:
+    """저장된 실행 하나의 초안 HTML(화면·Word·hwpx가 모두 이 한 벌에서 나온다)."""
+    from backend.nabo_style.ai_pipeline import compute
+    from backend.nabo_style.report import build, build_reply
+    saved = _read(RUNS / f"{run_id}.json")
+    if saved["state"].get("kind") == "triage":
+        case = triage_case(saved["state"])
+        case["ai"]["run_id"] = run_id
+        return build_reply(case), case
+    # 방법 결정 경로(위원회·총액형)는 결과를 저장해 두므로 _load_run처럼 그대로 쓴다
+    case = ai_case(saved if "result" in saved else compute(saved["state"], saved.get("overrides")))
+    case["ai"]["run_id"] = run_id
+    return build(case, saved["state"]), case
 
 
 def ai_runs() -> list[dict]:
@@ -360,7 +595,7 @@ def ai_runs() -> list[dict]:
             f.write_text(json.dumps(d, ensure_ascii=False, default=str), encoding="utf-8")
         out.append(dict(run_id=f.stem, bill_no=st["ident"]["bill_no"],
                         title=(st["ident"].get("title") or _meta(st["ident"]["bill_no"]).get("bill_name")
-                               or st["design"]["bill_title"]),
+                               or st.get("design", {}).get("bill_title") or "업로드 의안"),
                         proposer=st["ident"].get("proposer"), propose_date=st["cutoff"],
                         created=d.get("created"), reconstructed=d.get("reconstructed", False),
                         model=st.get("model"), **d["summary"]))
@@ -493,6 +728,18 @@ class Handler(BaseHTTPRequestHandler):
                 from backend.nabo_style.ledger_search import add_web_row
                 row = add_web_row(body["hit"])
                 self._json(dict(row=ledger_rows([row], "9999-12-31")[0]))
+            elif url.path in ("/api/nabo/ai/edit", "/api/nabo/ai/edit/undo"):
+                from backend.nabo_style import draft_edit
+                run_id = str(body.get("run_id") or "")
+                if not re.fullmatch(r"[\w-]+", run_id) or not (RUNS / f"{run_id}.json").exists():
+                    return self._json({"error": "실행 결과가 없습니다."}, 404)
+                if _read(RUNS / f"{run_id}.json")["state"].get("kind") == "triage":
+                    return self._json({"error": "회답 유형 판정서는 아직 AI 수정을 지원하지 않습니다."}, 400)
+                if url.path.endswith("/undo"):
+                    res = draft_edit.undo(run_id)
+                else:
+                    res = draft_edit.edit(run_id, str(body.get("instruction") or ""))
+                self._json(dict(res, run=_load_run(run_id)))
             elif url.path == "/api/nabo/ai/recompute":
                 if body.get("job") in JOBS and JOBS[body["job"]].get("out"):
                     state = JOBS[body["job"]]["out"]["state"]
@@ -500,17 +747,25 @@ class Handler(BaseHTTPRequestHandler):
                     state = _read(RUNS / f"{body['run_id']}.json")["state"]
                 else:
                     return self._json({"error": "실행 결과를 찾지 못했습니다."}, 404)
-                overrides = {k: dict(value=float(v["value"]), source=v.get("source", ""))
+                if state.get("kind") == "triage":
+                    return self._json({"error": "회답 유형 판정만 한 의안은 재계산할 값이 없습니다."}, 400)
+                if state.get("kind") in ("committee", "lump"):
+                    return self._json({"error": "위원회·총액형 추계는 아직 값 입력 후 재계산을 지원하지 않습니다. 부처 자료 요청 목록을 확인하세요."}, 400)
+                overrides = {k: dict(value=float(v["value"]), source=v.get("source", ""),
+                                     **({"year": int(v["year"])} if str(v.get("year") or "").strip() else {}),
+                                     **({"apply_rates": True} if v.get("apply_rates") else {}),
+                                     **({"accumulate": True} if v.get("accumulate") else {}),
+                                     **({"growth": v["growth"]} if v.get("growth") in ("임금", "물가", "고정") else {}))
                              for k, v in (body.get("overrides") or {}).items() if str(v.get("value", "")).strip()}
-                out = compute(state, overrides)
                 run_id = body.get("run_id") or JOBS.get(body.get("job"), {}).get("run_id")
                 if run_id and (RUNS / f"{run_id}.json").exists():
-                    saved = _read(RUNS / f"{run_id}.json")
-                    saved.update(overrides=overrides, summary=_summary(out))
-                    (RUNS / f"{run_id}.json").write_text(json.dumps(saved, ensure_ascii=False, default=str),
-                                                         encoding="utf-8")
+                    out = save_overrides(run_id, overrides)
+                else:
+                    out = compute(state, overrides)
                 case = ai_case(out)
                 case["ai"]["run_id"] = run_id
+                if run_id:
+                    _with_run(case, run_id)
                 self._json(case)
             else:
                 self._json({"error": "지원하지 않는 경로입니다."}, 404)
@@ -550,20 +805,57 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
+            elif url.path.startswith("/api/nabo/precedent/"):
+                bill_no, kind = (url.path.split("/")[-2:] + [""])[:2]
+                path = _precedent_path(bill_no, kind)
+                if not path:
+                    return self._json({"error": "선례 문서가 없습니다."}, 404)
+                data = path.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/pdf")
+                self.send_header("Content-Disposition", "inline; filename*=UTF-8''" + quote(f"{bill_no}_{PRECEDENT_FILES[kind]}.pdf"))
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            elif url.path == "/api/nabo/highlight":
+                kind, _, ref = query.get("doc", "").partition(":")
+                if kind == "run" and re.fullmatch(r"[\w-]+", ref) and (RUNS / f"{ref}.pdf").exists():
+                    path = RUNS / f"{ref}.pdf"
+                elif kind == "precedent":
+                    path = _precedent_path(*(ref.split(":") + [""])[:2])
+                else:
+                    path = None
+                if not path:
+                    return self._json({"error": "문서를 찾지 못했습니다."}, 404)
+                page = int(query["page"]) if query.get("page", "").isdigit() else None
+                png, no, marks = highlight.render(path.read_bytes(), query.get("q", ""), page)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("X-Page", str(no))
+                self.send_header("X-Marks", str(marks))
+                self.send_header("Content-Length", str(len(png)))
+                self.end_headers()
+                self.wfile.write(png)
             elif url.path.startswith("/api/nabo/ai/report/"):
-                from backend.nabo_style.ai_pipeline import compute
-                from backend.nabo_style.report import build
                 if not re.fullmatch(r"[\w-]+", tail) or not (RUNS / f"{tail}.json").exists():
                     return self._json({"error": "실행 결과가 없습니다."}, 404)
-                saved = _read(RUNS / f"{tail}.json")
-                case = ai_case(compute(saved["state"], saved.get("overrides")))
-                case["ai"]["run_id"] = tail
-                data = build(case, saved["state"]).encode("utf-8")
-                doc = query.get("format") == "doc"
+                from backend.nabo_style import draft_edit
+                page, case = report_page(tail)
+                if query.get("original") != "1":
+                    page = draft_edit.page(tail)
+                fmt = query.get("format")
+                name = f"{case['bill']['title'] or tail}_{(case.get('reply') or {}).get('kind') or '비용추계서'}_초안"
+                if fmt == "hwpx":
+                    from backend.nabo_style.hwpx import from_html
+                    data, ctype, name = from_html(page), "application/hwp+zip", name + ".hwpx"
+                elif fmt == "doc":
+                    data, ctype, name = page.encode("utf-8"), "application/msword", name + ".doc"
+                else:
+                    data, ctype, name = page.encode("utf-8"), "text/html; charset=utf-8", ""
                 self.send_response(200)
-                self.send_header("Content-Type", "application/msword" if doc else "text/html; charset=utf-8")
-                if doc:
-                    self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(f"{case['bill']['title'] or tail}_비용추계서_초안.doc"))
+                self.send_header("Content-Type", ctype)
+                if name:
+                    self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(name))
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
