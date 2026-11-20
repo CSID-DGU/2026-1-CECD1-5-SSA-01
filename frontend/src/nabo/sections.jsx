@@ -1,5 +1,5 @@
 import { useMemo } from 'react'
-import { GradeBadge, ResultBars, Timeline, ValueView } from './parts.jsx'
+import { GradeBadge, Highlight, ResultBars, Timeline, ValueView } from './parts.jsx'
 import { GRADE, pct, plainValue, won } from './util.js'
 
 function useSources(data) {
@@ -88,6 +88,7 @@ export function Clauses({ data, pdf }) {
             <span className="nb-ok">✓ 원문 확인
               {pdf && c.page && <a className="nb-page-link" href={`${pdf}#page=${c.page}`} target="_blank" rel="noreferrer">PDF {c.page}쪽 ↗</a>}
             </span>
+            <Highlight link={c.highlight} />
           </li>
         ))}
       </ul>

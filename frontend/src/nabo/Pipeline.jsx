@@ -1,12 +1,15 @@
 import { useEffect, useState } from 'react'
 import { ValueView } from './parts.jsx'
+import { FactorTable, ReplyBadge } from './reply.jsx'
 
 const STEPS = [
   { key: 'read', title: '문서 읽기', who: '코드', desc: 'PDF 텍스트 · 의안번호 · 발의일(= 자료 사용 기준일)' },
+  { key: 'triage', title: '회답 유형 판정', who: 'AI + 코드', desc: '재정수반요인 · 추계 여부 · 미첨부 근거(1·2·3호) → 코드가 인용 대조 후 유형 결정' },
   { key: 'clauses', title: '조문 분석', who: 'AI', desc: '지급대상 · 지급액 · 지급연도 설계 → 코드가 인용·금액을 원문 대조' },
-  { key: 'search', title: '기준정보 원장 검색', who: '코드', desc: '발의일 이전 공개 · 이 의안 자신의 정답 제외' },
+  { key: 'search', title: '기준정보 원장 검색', who: '코드 + AI', desc: '코드가 후보를 꺼내고(발의일 이전 공개 · 이 의안 정답 제외) · 맞는 행이 없으면 AI가 검색어를 바꿔 한 번 더 · 그래도 없을 때만 웹' },
   { key: 'pick', title: '근거 선택', who: 'AI', desc: '후보 중 조문 범위·기준시점이 맞는 행 선택' },
   { key: 'web', title: '웹 검색 · 원문 확인', who: 'AI + 코드', desc: '원장에 없는 값만 · 코드가 원문을 직접 열어 숫자 확인' },
+  { key: 'lump', title: '총액형 설계', who: 'AI + 코드', desc: '과거 집행액 · 재원 비율 · 보수표 · 현행 총소요 → 코드가 출처·공개일·인용 숫자 확인' },
   { key: 'calc', title: '검증 · 계산', who: '코드', desc: '공개일 · 단위 · 합계 점검 후 산식 계산' },
 ]
 
@@ -23,6 +26,17 @@ function dataOf(state, step) {
 function StepDetail({ stepKey, state, all }) {
   const d = dataOf(state, stepKey)
   const problems = state.events.find((e) => e.data?.problems)?.data.problems
+  if (stepKey === 'triage' && d?.decision) {
+    return (
+      <div className="ai-detail">
+        <p><ReplyBadge kind={d.decision.kind} /> {d.triage.summary}</p>
+        {problems?.length > 0 && (
+          <div className="ai-retry"><b>코드 검증에서 되돌린 답 {problems.length}건</b><ul>{problems.map((p) => <li key={p}>{p}</li>)}</ul></div>
+        )}
+        <FactorTable reply={d.decision} />
+      </div>
+    )
+  }
   if (stepKey === 'clauses' && d?.design) {
     const g = d.design
     return (
@@ -40,7 +54,7 @@ function StepDetail({ stepKey, state, all }) {
             {g.groups.map((x) => (
               <tr key={x.name}>
                 <td><b className={x.sign < 0 ? 'neg' : 'pos'}>{x.sign < 0 ? '− ' : '+ '}{x.name}</b><small>{x.who}</small></td>
-                <td>{x.amount_min_won.toLocaleString()}{x.amount_max_won !== x.amount_min_won && ` ~ ${x.amount_max_won.toLocaleString()}`}원{x.times_per_year > 1 && ` × 연 ${x.times_per_year}회`}</td>
+                <td>{x.amount_min_won.toLocaleString()}{x.amount_max_won !== x.amount_min_won && ` ~ ${x.amount_max_won.toLocaleString()}`}원{x.pay_months > 0 ? ` × ${x.pay_months}개월분 1회` : x.times_per_year > 1 && ` × 연 ${x.times_per_year}회`}</td>
                 <td>{x.amount_clause_id}</td>
                 <td>{x.search_queries.map((q) => <span key={q} className="ai-q">{q}</span>)}</td>
               </tr>
@@ -144,15 +158,17 @@ export function Pipeline({ events, running }) {
     <ol className="ai-steps">
       {STEPS.map((s, i) => {
         const st = stepState(events, s.key)
-        const skipped = s.key === 'web' && st.status === 'wait' && events.some((e) => e.step === 'calc')
-        const isOpen = open[s.key] ?? (st.status === 'done' && ['clauses', 'search', 'web', 'calc'].includes(s.key))
+        const stopped = !running && st.status === 'wait' && events.some((e) => e.step === 'triage' && e.status === 'done')
+          && !events.some((e) => e.step === 'calc')
+        const skipped = (s.key === 'web' && st.status === 'wait' && events.some((e) => e.step === 'calc')) || stopped
+        const isOpen = open[s.key] ?? (st.status === 'done' && ['triage', 'clauses', 'search', 'web', 'calc'].includes(s.key))
         return (
           <li key={s.key} className={`ai-step ${skipped ? 'skip' : st.status}`}>
             <div className="ai-step-head" onClick={() => setOpen({ ...open, [s.key]: !isOpen })}>
               <span className="ai-dot">{st.status === 'done' ? '✓' : st.status === 'error' ? '!' : st.status === 'running' ? '' : skipped ? '–' : i + 1}</span>
               <div>
                 <b>{s.title}</b> <span className={`ai-who ${s.who.startsWith('AI') ? 'gpt' : 'code'}`}>{s.who}</span>
-                <p>{skipped ? '원장에서 모든 값을 찾아 웹 검색을 건너뜀' : st.last?.text ?? s.desc}</p>
+                <p>{stopped ? '회답 유형 판정에서 종료 — 자동 계산 대상이 아님' : skipped ? '원장에서 모든 값을 찾아 웹 검색을 건너뜀' : st.last?.text ?? s.desc}</p>
               </div>
               <span className="ai-time">
                 {st.status === 'running' && running ? `${elapsed}초` : st.last ? `${st.last.t}s` : ''}
@@ -171,6 +187,7 @@ const TIPS = [
   '발의일 이후에 공개된 자료는 코드가 자동으로 막아요.',
   'AI가 쓴 인용문이 원문에 글자 그대로 없으면 되돌려 보내 다시 쓰게 해요.',
   '이 의안 자신의 국회예산정책처 추계서 값은 검색 대상에서 빠져요.',
+  '실제 회답의 절반 이상은 비용추계서가 아니라 미첨부 사유서이거나 사유서가 필요 없는 의안이에요.',
   '웹에서 찾은 숫자는 코드가 그 페이지를 직접 열어 숫자가 있는지 확인해요.',
 ]
 
@@ -185,7 +202,7 @@ export function Progress({ events, label }) {
   let current = STEPS[0]
   for (const s of STEPS) {
     const st = stepState(events, s.key)
-    if (st.status === 'done' || (s.key === 'web' && st.status === 'wait' && calcStarted)) score += 1
+    if (st.status === 'done' || (['web', 'lump'].includes(s.key) && st.status === 'wait' && calcStarted)) score += 1
     else if (st.status === 'running') { score += 0.4; current = s }
   }
   const pctDone = Math.min(99, Math.round((score / STEPS.length) * 100))
@@ -198,7 +215,7 @@ export function Progress({ events, label }) {
           <b>{events.length ? `${current.title} 중` : `${label} 준비 중`}<span className="ai-dots" /></b>
           <p>{last?.text ?? 'PDF를 서버로 보내는 중'}</p>
         </div>
-        <span className="ai-progress-num">{pctDone}%<small>{Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, '0')} 경과 · 보통 2~4분</small></span>
+        <span className="ai-progress-num">{pctDone}%<small>{Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, '0')} 경과 · 판정 1분 · 계산까지 3~5분</small></span>
       </div>
       <div className="ai-bar"><i style={{ width: `${Math.max(4, pctDone)}%` }} /></div>
       <p className="ai-tip">💡 {TIPS[Math.floor(elapsed / 8) % TIPS.length]}</p>
