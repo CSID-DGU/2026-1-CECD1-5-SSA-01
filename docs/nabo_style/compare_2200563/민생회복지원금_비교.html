@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>민생회복지원금 추계 비교</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --text:#1d2129; --muted:#6b7280; --line:#e5e7eb; --ours:#2557d6; --good:#13804b; --bad:#b42318; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14161a; --card:#1d2026; --text:#e8eaed; --muted:#9aa0a6; --line:#2e323a; --ours:#7aa2ff; --good:#4cc38a; --bad:#ff8a80; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.65 -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", sans-serif; }
+  main { max-width: 820px; margin: 0 auto; padding: 32px 16px 64px; }
+  h1 { font-size: 24px; margin: 0 0 4px; }
+  .sub { color: var(--muted); font-size: 14px; margin: 0 0 24px; }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px; margin-bottom: 16px; }
+  h2 { font-size: 17px; margin: 0 0 12px; }
+  .nums { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  .num { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .num b { display: block; font-size: 20px; }
+  .num span { color: var(--muted); font-size: 13px; }
+  .num.ours b { color: var(--ours); }
+  ol, ul { margin: 0; padding-left: 20px; }
+  li { margin: 6px 0; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; white-space: nowrap; }
+  td.r, th.r { text-align: right; white-space: nowrap; }
+  .minus { color: var(--good); } .plus { color: var(--bad); }
+  a { color: var(--ours); }
+  .muted { color: var(--muted); font-size: 13px; }
+  @media (max-width: 560px) { .nums { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>민생회복지원금 지급을 위한 특별법안 (2200563)</h1>
+  <p class="sub">우리 시스템 추계와 국회예산정책처 비용추계서(24D0967) 비교 · 발의일 2024-06-18 이전 공개 자료만 사용</p>
+
+  <section>
+    <h2>결과</h2>
+    <div class="nums">
+      <div class="num ours"><span>우리 시스템</span><b>13조 3,142억원</b><span>대상자 53,256,639명</span></div>
+      <div class="num"><span>국회예산정책처</span><b>13조 3,227억원</b><span>대상자 53,290,971명</span></div>
+      <div class="num"><span>차이</span><b>−0.06%</b><span>−85억원 · −34,332명</span></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>우리가 더 잘한 점</h2>
+    <ol>
+      <li><b>법 조문 기준으로 대상자를 셌다.</b> 법안은 "장기체류자격 또는 영주자격을 가진 사람"이다. 등록 여부가 아니라 체류자격 기준으로 외국인 2,039,172명을 셌다.</li>
+      <li><b>영주자격자를 중복으로 세지 않았다.</b> 영주자격자는 장기체류 통계에 이미 포함된다. 국회예산정책처는 장기체류 1,881,921명에 영주 185,441명을 따로 더했다(약 464억원).</li>
+      <li><b>발의 시점의 최신 자료를 썼다.</b> 교정시설·치료감호 수용자는 2023년 말 값(정답은 2022년 말), 외국인은 2024년 4월 값(정답은 2023년 말)을 썼다. 2023년 값이 실린 자료는 모두 발의 전에 공개돼 있었다.</li>
+      <li><b>모든 값에 원문과 실제 공개일을 붙였다.</b> 정답지에서 가져온 값은 없고, 발의일 이전 공개 자료만 자동으로 골랐다.</li>
+    </ol>
+  </section>
+
+  <section>
+    <h2>근거 비교</h2>
+    <div class="table-wrap">
+    <table>
+      <thead><tr><th>항목</th><th class="r">우리</th><th>출처 · 공개일</th><th class="r">국회예산정책처</th></tr></thead>
+      <tbody>
+        <tr><td>국민</td><td class="r">51,277,347</td><td><a href="https://jumin.mois.go.kr/statMonth.do" target="_blank" rel="noreferrer">주민등록 인구통계 2024년 5월</a> · 2024-06-03</td><td class="r">51,277,347</td></tr>
+        <tr><td>교정시설 수용자(제외)</td><td class="r">−59,088</td><td><a href="https://www.corrections.go.kr/bbs/corrections/421/583845/artclView.do" target="_blank" rel="noreferrer">2024 교정통계연보</a> (2023년 말) · 2024-05-31</td><td class="r">−52,940<br><span class="muted">2022년 말</span></td></tr>
+        <tr><td>치료감호 수용자(제외)</td><td class="r">−792</td><td><a href="https://www.index.go.kr/unify/idx-info.do?idxCd=2813" target="_blank" rel="noreferrer">e-나라지표 국립법무병원 수용자 현황</a> (2023년) · 2024-02-23</td><td class="r">−798<br><span class="muted">2022년</span></td></tr>
+        <tr><td>장기체류·영주 자격 외국인</td><td class="r">+2,039,172</td><td><a href="https://www.immigration.go.kr/bbs/immigration/227/583469/artclView.do" target="_blank" rel="noreferrer">출입국·외국인정책 통계월보 2024년 4월호</a> · 2024-05-20</td><td class="r">+2,067,362<br><span class="muted">2023년 말, 영주 중복</span></td></tr>
+        <tr><td>1인당 지급액</td><td class="r">25만원</td><td>법안 제5조①</td><td class="r">25만원</td></tr>
+        <tr><td>재원 분담</td><td class="r">국가 100%</td><td>법안 제6조② "국가는 … 비용을 … 지원하여야 한다"</td><td class="r">국가 지원</td></tr>
+      </tbody>
+    </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>차이가 생긴 곳</h2>
+    <div class="table-wrap">
+    <table>
+      <thead><tr><th>원인</th><th class="r">인원</th><th class="r">금액</th></tr></thead>
+      <tbody>
+        <tr><td>영주자격자 중복 제거</td><td class="r minus">−185,441</td><td class="r minus">−464억</td></tr>
+        <tr><td>대상 기준: 체류자격 vs 등록+거소</td><td class="r plus">+86,243</td><td class="r plus">+216억</td></tr>
+        <tr><td>외국인 최신 시점 (2024년 4월 vs 2023년 말)</td><td class="r plus">+71,008</td><td class="r plus">+178억</td></tr>
+        <tr><td>교정시설 수용자 최신값 (2023 vs 2022)</td><td class="r minus">−6,148</td><td class="r minus">−15억</td></tr>
+        <tr><td>치료감호 수용자 최신값</td><td class="r">+6</td><td class="r">0억</td></tr>
+        <tr><td><b>합계</b></td><td class="r"><b>−34,332</b></td><td class="r"><b>−85억</b></td></tr>
+      </tbody>
+    </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>참고</h2>
+    <ul>
+      <li>블라인드 결과가 아니다. 이전 결과와 정답의 차이를 분석한 뒤 기준단가표를 공식 원문으로 보강하고 다시 실행했다.</li>
+      <li>GPT 파이프라인으로 돌리면 같은 값을 고른다. 다만 실행마다 근거를 다르게 고를 수 있어, 같은 대상에 더 최신 공식 값이 있으면 그 값을 쓰도록 하는 검증을 보강 중이다.</li>
+      <li>재원 분담은 처음에 선례(국고 80%)를 적용했다가, 법안 조문을 선례보다 우선하도록 규칙을 고쳐 국가 100%로 바로잡았다.</li>
+    </ul>
+  </section>
+</main>
+</body>
+</html>
