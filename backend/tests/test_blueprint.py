@@ -228,6 +228,7 @@ class MethodStageTest(unittest.TestCase):
         body = lambda i, n, m, alt=False, payer="국가": dict(id=i, name=n, method=m, payer=payer, includes="", alt=alt, why="w")
         return dict(factors=[
             dict(clause_id="안 제16조의2", decision="추계(부처 자료)", reason_type="해당없음", reason="", why="F1 구축비는 부처 자료",
+                 ask=dict(ministry="고용노동부", items=["원격영상회의 시스템 구축비"], formula="구축비 1식"),
                  bodies=[body("B1", "원격영상회의 시스템", "부처 제출 자료")]),
             dict(clause_id="안 제6조", decision="3호", reason_type="하위법령위임", reason="위원 수를 대통령령에 위임하여 추정 곤란",
                  why="위원회판정.구성위임", bodies=[body("B2", "노동위원회 증원", "수당 산식", alt=True)])])

@@ -20,6 +20,8 @@ import os
 import re
 import sys
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
+import unicodedata
 from datetime import date
 from functools import lru_cache
 from pathlib import Path
@@ -78,16 +80,23 @@ def no_web(instruction: str, web: bool) -> tuple[str, bool]:
     return (instruction + NO_WEB_NOTE, False) if NO_WEB and web else (instruction, web)
 
 
-def gpt(name: str, instruction: str, schema: dict, *, web: bool = False, pdf: bytes | None = None) -> tuple[dict, dict]:
-    """With `pdf`, the bill PDF is attached as a file so the model reads its layout (e.g. the 신·구조문대비표 columns)."""
-    instruction, web = no_web(instruction, web)
+def gpt(name: str, instruction: str, schema: dict, *, web: bool = False, pdf: bytes | None = None,
+        allow_web: bool = False, effort: str | None = None) -> tuple[dict, dict]:
+    """With `pdf`, the bill PDF is attached as a file so the model reads its layout (e.g. the 신·구조문대비표 columns).
+    allow_web: 사용자가 화면에서 직접 누른 웹 검색(통계 찾기)은 추계 실행의 웹 끄기(NABO_NO_WEB)와 무관하게 쓴다.
+    effort: 화면 검색처럼 빨리 답해야 하는 짧은 호출은 'low'."""
+    if not allow_web:
+        instruction, web = no_web(instruction, web)
     if PROVIDER == "claude":
-        return _claude(instruction, schema, web=web, pdf=pdf)
+        t0 = time.time()
+        out = _claude(instruction, schema, web=web, pdf=pdf, effort=effort or EFFORT)
+        _time_log(name, time.time() - t0, effort or EFFORT, web, pdf is not None, len(instruction), out[1])
+        return out
     message = instruction if pdf is None else [{"role": "user", "content": [
         {"type": "input_file", "filename": "bill.pdf",
          "file_data": "data:application/pdf;base64," + base64.b64encode(pdf).decode("ascii")},
         {"type": "input_text", "text": instruction}]}]
-    body = {"model": MODEL, "reasoning": {"effort": EFFORT}, "input": message,
+    body = {"model": MODEL, "reasoning": {"effort": effort or EFFORT}, "input": message,
             "text": {"format": {"type": "json_schema", "name": name, "strict": True, "schema": schema}}}
     if web:
         body["tools"] = [{"type": "web_search"}]
@@ -110,7 +119,29 @@ def gpt(name: str, instruction: str, schema: dict, *, web: bool = False, pdf: by
     return json.loads(text), dict(model=data.get("model"), usage=data.get("usage", {}), searches=searches)
 
 
-def _claude(instruction: str, schema: dict, *, web: bool, pdf: bytes | None) -> tuple[dict, dict]:
+CALL_LOG = Path(__file__).resolve().parents[1] / "generated/nabo_style/ai_calls.jsonl"
+
+
+def _time_log(name: str, secs: float, effort: str, web: bool, pdf: bool, chars: int, info: dict) -> None:
+    """AI 호출마다 걸린 시간·토큰을 한 줄씩 남긴다(느린 단계 찾기용)."""
+    u = info.get("usage") or {}
+    try:
+        with CALL_LOG.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(dict(at=time.strftime("%Y-%m-%d %H:%M:%S"), name=name, secs=round(secs, 1), effort=effort,
+                                    web=web, pdf=pdf, prompt_chars=chars, searches=len(info.get("searches") or []),
+                                    **{k: u.get(k) for k in ("input_tokens", "output_tokens", "cache_read_input_tokens")}),
+                               ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _json_text(text: str) -> str:
+    """형식 강제 없이 받은 답에서 JSON 본문만 꺼낸다(코드블록·앞뒤 설명 제거)."""
+    a, b = text.find("{"), text.rfind("}")
+    return text[a:b + 1] if a >= 0 and b > a else text
+
+
+def _claude(instruction: str, schema: dict, *, web: bool, pdf: bytes | None, effort: str = EFFORT) -> tuple[dict, dict]:
     """gpt() on the Claude API: JSON outputs for the schema, the PDF as a document block, server-side web search."""
     import anthropic
 
@@ -126,7 +157,7 @@ def _claude(instruction: str, schema: dict, *, web: bool, pdf: bytes | None) -> 
         messages = [{"role": "user", "content": doc + [{"type": "text", "text": text}]}]
         while True:
             kw = dict(model=MODEL, max_tokens=64000, messages=messages, betas=["server-side-fallback-2026-07-01"],
-                      fallbacks="default", output_config=dict(effort=EFFORT, **({"format": fmt} if fmt else {})))
+                      fallbacks="default", output_config=dict(effort=effort, **({"format": fmt} if fmt else {})))
             with client.beta.messages.stream(**kw, **({"tools": tools} if tools else {})) as stream:
                 msg = stream.get_final_message()
             served[0] = msg.model
@@ -153,6 +184,12 @@ def _claude(instruction: str, schema: dict, *, web: bool, pdf: bytes | None) -> 
         try:
             text = ask(instruction, tools, fmt)
         except anthropic.BadRequestError as exc:
+            if "grammar" in str(exc).lower():
+                # 스키마가 너무 커서 형식 강제를 못 거는 경우: 스키마를 지시문에 붙여 JSON만 쓰게 하고 받은 뒤 파싱한다
+                text = _json_text(ask(instruction + "\n\n=== 출력 형식 ===\n아래 JSON 스키마에 맞는 JSON 객체 하나만 출력하라"
+                                      "(설명·코드블록 없이, 필수 항목 빠짐없이).\n" + json.dumps(schema, ensure_ascii=False),
+                                      tools, None))
+                return json.loads(text), dict(model=served[0], usage=usage, searches=searches)
             if not tools or "citation" not in str(exc).lower():
                 raise
             # web search always cites its sources, which JSON outputs refuse: search first, then write the JSON from the notes
@@ -218,7 +255,7 @@ WEB_SCHEMA = _obj({"groups": ARR(_obj({
 
 PICK_SCHEMA = _obj({
     "groups": ARR(_obj({"name": S, "ledger_id": S, "extra_ledger_ids": ARR(S), "overlap_why": S,
-                        "why": S, "caveat": S, "rate_ledger_id": S, "extra_rate_ledger_ids": ARR(S), "rate_why": S,
+                        "why": S, "caveat": S, "rate_ledger_id": S, "extra_rate_ledger_ids": ARR(S), "rate_why": S, "rate_in_people": B,
                         "rate_trend_years": I, "people_trend": B, "people_trend_why": S, "people_average_years": I,
                         "amount_ledger_id": S, "amount_key": S, "amount_pick_why": S, "months_ledger_id": S, "total_ledger_id": S,
                         "alt_ledger_id": S, "alt_why": S, "people_latest_id": S, "people_lag_years": I, "people_first_id": S,
@@ -230,9 +267,18 @@ PICK_SCHEMA = _obj({
 
 # ---------------------------------------------------------------- bill text
 
+# 의안 PDF에 호환용 한자(路 U+F937 등)가 섞이면 AI가 쓴 표준 한자 인용이 원문 대조에서 떨어진다 — 그 범위만 표준 글자로 바꾼다
+# (NFKC 전체를 쓰면 'ㆍ' 같은 한글 가운뎃점도 바뀐다)
+CJK_COMPAT = re.compile("[豈-﫿\U0002f800-\U0002fa1f]")
+
+
+def std_hanja(s: str) -> str:
+    return CJK_COMPAT.sub(lambda m: unicodedata.normalize("NFKC", m.group(0)), s)
+
+
 def bill_pages(pdf: bytes) -> list[str]:
     with fitz.open(stream=pdf, filetype="pdf") as doc:
-        return [p.get_text() for p in doc]
+        return [std_hanja(p.get_text()) for p in doc]
 
 
 def bill_identity(pages: list[str]) -> dict:
@@ -253,7 +299,8 @@ def bill_identity(pages: list[str]) -> dict:
     head = re.sub(r"-\s*\d+\s*-", "", pages[0] if pages else "")
     cover = re.search(r"^(.*?)\(\s*([^()]*?의원)\s*(?:대표)?\s*발의\s*\)", head, re.S)
     title = re.sub(r"\s+", " ", cover.group(1)).strip() if cover else ""
-    return dict(bill_no=no, propose_date=proposed or meta.get("propose_date", ""),
+    # 의안정보(metadata)의 발의일을 먼저 쓴다 — 의안 PDF에 발의연월일이 잘못 인쇄된 경우가 있다(2025년 의안에 '2024. 10. 24.')
+    return dict(bill_no=no, propose_date=meta.get("propose_date") or proposed,
                 proposer=meta.get("proposer") or (cover.group(2).replace(" ", "") if cover else ""),
                 committee=meta.get("committee") or "", title=meta.get("bill_name") or title[:120])
 
@@ -310,6 +357,20 @@ def _estimate_topic(bill_no: str) -> str:
 
 
 PARTIAL_PER_QUERY = 6  # rows matching only the query's key word (5자 이상), after the full matches
+YEARLY_TABLES = ("nts_", "fac_")  # 해마다 같은 표가 한 행씩인 공식 통계(국세통계연보 구간표·전국 시설 수): 후보에는 발의일 직전 최신 해만
+
+
+@lru_cache(maxsize=64)
+def _stale_yearly(cutoff: str) -> frozenset[str]:
+    """발의일 전에 공개된 같은 표의 지난 해 행 id — 최신 해 하나만 후보로 남겨 한 표가 후보 칸을 채우지 않게."""
+    newest: dict[str, dict] = {}
+    for r in _rows():
+        if (r.get("indicator") or "").startswith(YEARLY_TABLES) and r["published_at"] <= cutoff:
+            k = r["indicator"]
+            if k not in newest or (r["published_at"], r.get("reference_year") or 0) > (newest[k]["published_at"], newest[k].get("reference_year") or 0):
+                newest[k] = r
+    return frozenset(r["id"] for r in _rows() if (r.get("indicator") or "").startswith(YEARLY_TABLES)
+                     and r["published_at"] <= cutoff and newest[r["indicator"]]["id"] != r["id"])
 
 
 
@@ -325,12 +386,13 @@ def candidates(queries: list[str], cutoff: str, bill_no: str, limit: int = 14, k
     query words above rows matched only through their estimate's topic (2207363: 난임 추계서의 인원·비율 행 40개가
     '1일 지원단가 80,382원' 행을 밀어냄)."""
     seen, out, partial = set(), [], []
+    stale = _stale_yearly(cutoff)
     for q in queries:
         terms = q.split()
         key = [t for t in terms if len(t) >= 5]
         n_partial, cap = 0, PARTIAL_PER_QUERY if limit < 100 else 40  # the people catalogue keeps one row per series
         for r in _rows():
-            if r["id"] in seen or r["published_at"] > cutoff or r.get("source_bill") == bill_no:
+            if r["id"] in seen or r["published_at"] > cutoff or r.get("source_bill") == bill_no or r["id"] in stale:
                 continue
             if r["id"].startswith("erce:salary:") or (keep and not keep(r)):
                 continue
@@ -342,6 +404,18 @@ def candidates(queries: list[str], cutoff: str, bill_no: str, limit: int = 14, k
                 seen.add(r["id"])
                 partial.append(r)
                 n_partial += 1
+        if len(terms) > 1 and not any(all(t in f"{r['id']} {r['name']}" for t in terms) for r in out):
+            # 낱말이 조금 다른 이름(검색 '1인당 사무실 면적' ↔ 행 '직원 1인당 사무면적'): 행 이름에 검색어 두 글자 조각이
+            # 3/4 이상 있으면 붙인다 — 이름만 본다(추계서 본문까지 보면 아무 행이나 걸림)
+            grams = {w[i:i + 2] for w in terms for i in range(len(w) - 1)}
+            for r in _rows():
+                if n_partial >= cap or r["id"] in seen or r["published_at"] > cutoff or r.get("source_bill") == bill_no \
+                        or r["id"] in stale or r["id"].startswith("erce:salary:") or (keep and not keep(r)):
+                    continue
+                if grams and sum(g in r["name"] for g in grams) >= 0.75 * len(grams):
+                    seen.add(r["id"])
+                    partial.append(r)
+                    n_partial += 1
     official = ("공식", "법령", "통계")
     # official sources first, newest first inside each bucket
     for rows in (out, partial):
@@ -384,7 +458,7 @@ def people_candidates(queries: list[str], cutoff: str, bill_no: str, years: list
     # the catalogue holds official series; precedent rows (hundreds of names) come in through keyword hits only
     pool += [r for r in _rows() if r["published_at"] <= cutoff and r.get("source_bill") != bill_no
              and not r["id"].startswith("erce:salary:") and not _usable_people(r)
-             and not (r.get("indicator") or "").startswith("support:")
+             and not (r.get("indicator") or "").startswith(("support:",) + YEARLY_TABLES)  # 세법 구간표는 키워드로만
              and r.get("region", "00") == "00"]  # 시도별 행(수백 개)은 키워드로만
 
     def rank(r):
@@ -453,8 +527,8 @@ def _rate_candidates(queries: list[str], cutoff: str, bill_no: str) -> list[dict
 def _brief(r: dict) -> dict:
     from backend.nabo_style.display import as_of_ko, by_year, clean_name, unit_ko
     v = by_year(r)
-    if isinstance(v, dict):
-        v = dict(list(v.items())[:12])
+    if isinstance(v, dict):  # 연도 계열은 12개까지, 구간표·시설 구분표(총급여 17칸, 노인복지시설 26칸 등)는 잘리지 않게 30개까지
+        v = dict(list(v.items())[:12 if all(str(k).isdigit() for k in v) else 30])
     as_of = r.get("as_of") or r.get("reference_year")
     return dict(id=r["id"], name=r["name"][:80], label=clean_name(r["name"]), value=v, unit=r.get("unit"),
                 unit_ko=unit_ko(r.get("unit")), as_of=as_of, as_of_ko=as_of_ko(as_of),
@@ -519,6 +593,8 @@ READ_PROMPT = """당신은 국회예산정책처(NABO) 비용추계 담당자입
     - "조문 산식": 금액이 기준값×비율로 정해짐(예: "1인 가구 기준중위소득의 100분의 40"; 감액률·가산률을 바꾸는 개정이면 그 차이만큼의 비율). amount_base는 {bases} 중 하나, amount_ratio는 조문의 비율(0~1), amount_clause_id는 그 조문, amount_min/max_won=0.
       조문이 법령상 정의 없는 기준(예: '최저생계비', '최저임금 수준')만 쓰고 비율을 적지 않았으면, 그 기준을 대신하는 공식 기준값과 비율 시나리오를 amount_scenarios에 쓰세요(예: 최저생계비 → 기준중위소득 1인가구 × [0.32, 0.60] — 생계급여 선정기준·채무자회생 생계비 수준). amount_ratio는 그중 낮은 값, amount_why에 각 비율의 근거를 적으세요. 비율은 '가정'으로 표시되고 시나리오별로 따로 계산됩니다. 이전 추계서의 연도별 전망 행보다 이 산식을 먼저 씁니다(공표값에서 직접 연장).
       부칙이 상향 일정을 대통령령에 맡기면(예: "3년을 넘지 아니하는 범위에서 단계적으로 상향"): 시행일이 날짜로 정해져 있으면 amount_phase에 연도별 비율 가정(최종 비율 이하, 적힌 연도만)을 쓰고 amount_why에 근거를 적으세요(가정으로 표시).
+      단계 방식은 가장 비슷한 선례를 따릅니다(국회예산정책처 같은 제도 2건이 갈림): ① 목표 차액(목표 − 현행)을 해마다 1/3씩 늘림 — 비율을 목표의 1/3·2/3·3/3로 적으면(예 40% → 0.133333·0.266667·0.4) 코드가 차액 단계로 바꿉니다,
+      ② 그 해 기준금액에 곱할 비율을 직접 올림(예 목표 40%를 30%·35%·40%) — 이 비율은 현행 지급액 비율(현행 월액 ÷ 기준금액)보다 높아야 합니다(인상 개정이 첫해에 깎이면 안 됨).
       시행일이 '공포 후 n개월'이면 첫 추계연도부터 목표 비율 전액으로 두세요(amount_phase=[]) — 국회예산정책처 참전명예수당 2건 중 이 경우 1건 전액(약한 근거).
       현행 지급액을 빼는 그룹(sign -1)은 현행 단가가 해마다 올라 왔으면 amount_indexed=true(최근 인상률로 연장, 동결 금지).
     - "법령 금액": 금액이 현행 법령(시행령 등) 조문에 있음. 현행 제도 확대에서 현행 지급액을 빼는 그룹, 또는 금액을 대통령령에 맡긴 신설 급여가 같은 성격의 기존 제도 금액을 빌릴 때. amount_law(법령 정식 명칭, 예 "○○법 시행령"), amount_article(예 "제7조"), amount_min/max_won(그 조문의 금액). 코드가 발의일 당시 시행 중인 조문에서 금액을 확인합니다. 제안이유에 적힌 금액만으로는 쓰지 마세요.
@@ -624,7 +700,8 @@ READ_PROMPT = """당신은 국회예산정책처(NABO) 비용추계 담당자입
   국회예산정책처 다수 관행대로 정하세요: 공포 후 6개월 — 1~6월 발의면 다음 해부터(319/425건), 7~12월 발의면 다다음 해부터(529/677건);
   다만 경계는 6월 20일 무렵입니다 — 6월 21일 이후 발의는 다다음 해부터(현금지원 정답지 6월 하순 12/18건,
   6월 상순 4/4건·중순 12/18건은 다음 해);
-  공포 후 3개월 — 1~6월 발의면 다음 해부터(61/64건), 7~12월 발의는 다음 해(54건)·다다음 해(51건)로 갈림(이유를 적으세요).
+  공포 후 3개월 — 1~6월 발의면 다음 해부터(61/64건), 7~8월 발의도 다음 해부터(34/45건), 9월 발의는 반반(다음 해 11·다다음 해 13건,
+  이유를 적으세요), 10~12월 발의는 다다음 해부터(30/36건; 회답이 11~12월이면 24/32건이 다다음 해);
   '공포한 날부터 시행'(유예 없음)이면 국회예산정책처 관행: 1월 발의는 발의한 해부터(13/21건 — 연초라 그해 안에 시행·집행될 수 있음),
   2~6월 발의는 다음 해부터(58/73건), 7~12월 발의는 다음 해부터(87/144건, 다다음 해 55건). 1회성 지급도 같은 해를 씁니다.
   기존 사업이 이미 진행 중(신청 접수·심의 중)이라 같은 절차로 바로 지급되면 그 점을 근거로 적으세요.
@@ -708,6 +785,9 @@ PICK_PROMPT = """당신은 NABO 비용추계 담당자입니다. 각 대상 그�
 - 지급률 후보가 붙은 그룹은 rate_ledger_id에 비율 행을 고르세요. 기존 사업 확대면 바로 그 사업의 집행계수·집행률 행이어야 합니다(다른 사업의 지급률을 빌리지 않음). 같은 사업의 비율 행이 여러 개면 공개일이 가장 최근인 행(목록 맨 앞)을 고르세요. 맞는 행이 없으면 "".
   비율이 둘 이상 곱해지면(예: 0~17세 인구 × 둘째 자녀 비율 × 그 사업 집행계수) 첫 비율을 rate_ledger_id에, 나머지를 extra_rate_ledger_ids에 넣으세요. 아니면 [].
   비율 행이 연도별 값이면 추계연도 값은 그대로 쓰고, 없는 연도는 rate_trend_years=N(최근 N개년 연평균 증감률로 연장, 예 10) 또는 0(최근 값 유지)으로 정하세요.
+  rate_in_people: 고른 인원 행이 이미 조문 집단 그 자체라(예: 인구감소지역 89개 시·군·구 총인구 합계, 이미 저소득만 센 대상자 수)
+  곱할 구성비·연령 비율이 필요 없으면 true(rate_why에 왜 그 행이 집단 전체인지 적음). 비율을 곱해야 하는데 행이 없으면 false.
+  지급률·집행률(신청·수령 실적)이 없을 뿐이면 이 칸과 상관없이 false로 둡니다.
 - 지급액 후보가 붙은 그룹은 amount_ledger_id에 1인당 지급액 행(원 단위)을 고르고 amount_pick_why에 이유를 쓰세요. 고른 행의 값이 연도가 아니라 구분별(거주기간별·등급별·대상별)로 여러 금액이면 이 그룹에 맞는 구분 이름을 amount_key에 값에 적힌 그대로 넣으세요(코드가 그 금액만 씁니다). 그 밖에는 amount_key="". 행이 'N일분·N일 상한' 금액이고 그룹이 일 단위로 지급되면(times_per_year=지급 일수) 그 행을 그대로 고르세요 — 코드가 N으로 나눠 1일 단가로 씁니다. 맞는 행이 없거나 지급액 후보가 없는 그룹은 "".
 - 그룹의 금액이 인원 × 단가가 아니라 한 해 총액(사업의 연간 예산·집행액, 단위 원/년 등)으로 정해지면 — 예: 새 급여가 생기면서 끝나는 기존 사업의 연간 예산을 통째로 빼는 차감 그룹 — ledger_id는 ""로 두고 total_ledger_id에 그 총액 행(지급액 후보나 인원 후보에 실린 원 단위 행)을 넣으세요. 코드가 그 금액을 해마다 그대로 더하거나 뺍니다. 인원을 지어내지 않습니다. 해당 없으면 "".
 - 비율이 아니라 1보다 큰 배수(예: 가구당 평균 자녀 수 1.4명/가구)를 곱해야 하고 그 행이 인원 후보에 있으면 extra_rate_ledger_ids에 넣으세요 — 코드가 100으로 나누지 않고 그대로 곱합니다.
@@ -776,10 +856,20 @@ def _number_on_page(page: str, value: float) -> bool:
     from backend.nabo_style.support_amounts import won_list
     if value in won_list(page):  # '월 30만 원' carries 300,000
         return True
-    # '14만 마리', '4만 3천두' — numbers written with 만·천
-    for m in re.finditer(r"(\d+(?:\.\d+)?)\s*만(?:\s*(\d+)\s*천)?|(\d+)\s*천(?!\s*원)", page):
-        n = float(m.group(1)) * 1e4 + float(m.group(2) or 0) * 1e3 if m.group(1) else float(m.group(3)) * 1e3
+    # '14만 마리', '4만 3천두', '34만7785건', '25만 2,000건', '25만 4천 3백 명' — numbers written with 만·천·백
+    for m in re.finditer(r"(\d+(?:\.\d+)?)\s*만", page):
+        n, tail = float(m.group(1)) * 1e4, page[m.end():m.end() + 24]
+        while (t := re.match(r"\s*(\d[\d,]*)\s*(천|백)?", tail)):  # 만 뒤에 이어 적힌 자리까지 읽어 전체 수 하나로
+            part = float(t.group(1).replace(",", "") or 0)
+            if not t.group(2):
+                n += part if part < 1e4 else 0
+                break
+            n += part * (1e3 if t.group(2) == "천" else 1e2)
+            tail = tail[t.end():]
         if abs(n - value) < 1e-6:
+            return True
+    for m in re.finditer(r"(?<![\d만])(\d+)\s*천(?!\s*원)", page):
+        if abs(float(m.group(1)) * 1e3 - value) < 1e-6:
             return True
     for token in re.findall(r"\d[\d,]*(?:\.\d+)?", page):
         try:
@@ -1108,6 +1198,23 @@ def _check_amount(g: dict, by_id: dict, cutoff: str, added: list[dict] = ()) -> 
     return out
 
 
+def _background(fn, *args, **kw) -> Future:
+    """서로 기다릴 필요 없는 AI 단계를 동시에 돌린다. 결과·예외는 .result()에서 받는다."""
+    ex = ThreadPoolExecutor(max_workers=1)
+    fut = ex.submit(fn, *args, **kw)
+    ex.shutdown(wait=False)
+    return fut
+
+
+def _settle_bg(fut: Future | None) -> None:
+    """버리는 동시 작업도 끝까지 기다린다 — 끝나기 전에 다음 단계가 같은 계산을 다시 돌리면 기록이 섞인다."""
+    if fut:
+        try:
+            fut.result()
+        except Exception:  # noqa: BLE001 — 결과를 쓰지 않는 작업
+            pass
+
+
 def run(pdf: bytes, *, filename: str = "bill.pdf", log: Log | None = None, overrides: dict | None = None) -> dict:
     events: list[dict] = []
     sink = log or (lambda *_a: None)
@@ -1144,7 +1251,7 @@ def _run(pdf: bytes, log: Log, overrides: dict, t0: float) -> dict:
         f"{cutoff} 이전에 공개된 자료만 사용", dict(pages=len(pages), **ident))
 
     # 1b. GPT: 회답 유형 판정 ---------------------------------------------
-    log("triage", "running", f"AI({MODEL})가 재정수반요인을 찾고 회답 유형(비용추계서·미첨부사유서·사유서 불필요)을 판단하는 중", None)
+    log("triage", "running", f"AI가 재정수반요인을 찾고 회답 유형(비용추계서·미첨부사유서·사유서 불필요)을 판단하는 중", None)
     tri, decision, tri_problems, tri_retried, tri_info = triage.run(ident["bill_no"], cutoff, raw, operative, ident.get("title", ""), pdf=pdf,
                                                                        committee=ident.get("committee", ""))
     n_fiscal = len(decision["factors"])
@@ -1156,14 +1263,20 @@ def _run(pdf: bytes, log: Log, overrides: dict, t0: float) -> dict:
                    usage=[tri_info.get("usage")])
     from backend.nabo_style import guidebook
     if guidebook.ON and not tri.get("exempt"):
+        from backend.nabo_style import cash_basis
+        cash_args = (gpt, raw, operative, ident["bill_no"] or "", cutoff, ident.get("title", ""), log)
+        # 현금지원 선례 판정은 의안 원문만 읽으므로 사실 확인·방법 결정과 동시에 돌린다(방법 결정은 요인 유형을 바꾸지 않는다)
+        cash_job = (_background(cash_basis.run, *cash_args)
+                    if any(f.get("cost_type") in CASH_TYPES for f in decision["factors"]) else None)
         decision = _settle(pdf, raw, operative, ident, cutoff, triaged, log)
         # 선례 찾기는 요인마다 한 번만: 현금지원 조문은 22대 현금 사례 전체에서 같은 제도·같은 상황 선례를 찾고(넓은 후보),
         # 그렇게 선례가 붙은 요인은 아래 선례 고르기에서 뺀다 — 같은 요인을 좁은 후보로 한 번 더 찾지 않는다
         covered: set[str] = set()
-        if any(f.get("cost_type") in CASH_TYPES for f in decision["factors"]):
-            from backend.nabo_style import cash_basis
+        if not any(f.get("cost_type") in CASH_TYPES for f in decision["factors"]):
+            _settle_bg(cash_job)
+        else:
             try:
-                triaged["cash_basis"] = cash_basis.run(gpt, raw, operative, ident["bill_no"] or "", cutoff, ident.get("title", ""), log)
+                triaged["cash_basis"] = cash_job.result() if cash_job else cash_basis.run(*cash_args)
                 arts = set().union(*[cash_basis._arts(x.get("clause", "")) for x in triaged["cash_basis"]["items"] if x.get("picks")] or [set()])
                 covered = {f["clause_id"] for f in decision["factors"]
                            if f.get("cost_type") in CASH_TYPES and cash_basis._arts(f["clause_id"]) & arts}
@@ -1174,6 +1287,9 @@ def _run(pdf: bytes, log: Log, overrides: dict, t0: float) -> dict:
         from backend.nabo_style import precedent_pick
         try:
             triaged["precedent_basis"] = precedent_pick.run(gpt, triaged, log, skip=covered)
+            found = precedent_pick.conflicts(triaged["precedent_basis"], tri["factors"], triaged["decision"]["factors"])
+            triaged["decision"].update(conflicts=found, conflict_warning=precedent_pick.conflict_warning(found))
+            decision = triaged["decision"]
         except Exception as exc:  # noqa: BLE001
             log("precedent", "error", f"선례 고르기를 건너뜀: {exc}", None)
     if decision["kind"] != "비용추계서":
@@ -1200,13 +1316,18 @@ def _run(pdf: bytes, log: Log, overrides: dict, t0: float) -> dict:
                                   "재정수반요인과 추계 여부 판단까지 제공합니다.")
         return dict(status="triaged", state=triaged)
 
+    # 현금 산식 밖 기구(총액형·위원회)는 방법 결정표만 보면 되므로 아래 조문 분석 → 원장 → 근거 선택과 동시에 돌린다
+    calc_job = (_background(_method_calcs, pdf, operative, ident, cutoff, decision, triaged, log)
+                if triaged.get("method") else None)
+
     # 2. GPT: 조문 분석 -------------------------------------------------
-    log("clauses", "running", f"AI({MODEL})가 개정 조문을 읽고 지급대상·지급액·지급연도를 설계하는 중", None)
+    log("clauses", "running", f"AI가 개정 조문을 읽고 지급대상·지급액·지급연도를 설계하는 중", None)
     text = "\n".join(f"[p.{i + 1}]\n{p}" for i, p in enumerate(pages))[:60000]
     prompt = READ_PROMPT.format(bill_no=ident["bill_no"], cutoff=cutoff, text=text,
                                 bases=", ".join(f'"{b}"' for b in support_amounts.BASES))
     method = precedents.method_lessons_block(text, cutoff, ident["bill_no"])
     prompt += method + companion.prompt_block(raw, cutoff, ident["bill_no"] or "") + _frames(operative, ident, triaged)
+    prompt += _law_full(triaged)
     if triaged.get("cash_basis"):  # 같은 제도·같은 상황 선례의 산식과 그 회답 원문의 추계 대목을 따라 설계하게 한다
         from backend.nabo_style import cash_basis
         prompt += cash_basis.design_block(triaged["cash_basis"])
@@ -1223,6 +1344,7 @@ def _run(pdf: bytes, log: Log, overrides: dict, t0: float) -> dict:
     if not design["is_cash_support"]:
         log("clauses", "error", f"현금 지원금 법안이 아니에요: {design['not_supported_reason']}", dict(design=design))
         triaged["unsupported"] = f"현금 지원금 계산기를 적용할 수 없어요: {design['not_supported_reason']}"
+        _settle_bg(calc_job)  # 현금 기구까지 총액형으로 다시 계산하므로 동시 작업 결과는 쓰지 않는다
         return _rest_by_method(pdf, operative, ident, cutoff, decision, triaged, log)
     bad = {p.split(":")[0] for p in problems}
     design["clauses"] = [c for c in design["clauses"] if re.sub(r"\s+", "", c["quote"]) in operative]
@@ -1238,6 +1360,7 @@ def _run(pdf: bytes, log: Log, overrides: dict, t0: float) -> dict:
     if not design["groups"]:
         log("clauses", "error", "검증을 통과한 지급 그룹이 없어요", dict(problems=problems))
         triaged["unsupported"] = "지급대상·지급액 조문을 원문과 대조하지 못해 계산하지 못했어요: " + "; ".join(problems[:3])
+        _settle_bg(calc_job)
         return _rest_by_method(pdf, operative, ident, cutoff, decision, triaged, log)
     log("clauses", "done",
         f"조문 {len(design['clauses'])}개 원문 확인 · 대상 그룹 {len(design['groups'])}개 · "
@@ -1366,8 +1489,8 @@ def _run(pdf: bytes, log: Log, overrides: dict, t0: float) -> dict:
     # 5. 검증 + 계산 ----------------------------------------------------
     log("calc", "running", "선택된 근거를 검증하고 산식에 값을 넣어 계산하는 중", None)
     aside = unpriced_factors(dict(design=design, decision=decision))
-    if triaged.get("method"):  # 가이드북 경로: 현금 산식 밖 기구는 방법 결정표대로 계산기에 나눠 보낸다
-        lump_ans, committee_ans = _method_calcs(pdf, operative, ident, cutoff, decision, triaged, log)
+    if calc_job:  # 가이드북 경로: 현금 산식 밖 기구는 방법 결정표대로 계산기에 나눠 보낸다(위에서 동시에 시작)
+        lump_ans, committee_ans = calc_job.result()
     else:
         lump_ans = _run_lump(pdf, operative, ident, cutoff, [f for f in decision["factors"]
                                                               if f["clause_id"] in {m["clause_id"] for m in aside}],
@@ -1418,6 +1541,7 @@ def shift_period(state: dict, start) -> dict:
 
 def compute(state: dict, overrides: dict | None = None) -> dict:
     """Deterministic part only: verify GPT's picks, apply user inputs, calculate. No model call."""
+    state = dict(state, decision=triage.settle(state.get("decision")))  # 옛 실행에도 바뀐 일반 규칙(3호 요청·수입 증가)
     if state.get("kind") == "method":
         return compute_method(state, overrides)
     state = shift_period(state, (overrides or {}).get(START_YEAR))
@@ -1514,6 +1638,11 @@ def _frames(operative: str, ident: dict, triaged: dict) -> str:
             + guidebook.render(ids, ident["bill_no"] or "", triaged.get("cutoff") or "9999", ident.get("title", ""))) if ids else ""
 
 
+def _law_full(triaged: dict) -> str:
+    """판정 단계가 받아 둔 '의안이 고치는 조의 현행 전문' — 바뀌지 않는 항의 현행 정수·상한·기간을 뒤 단계도 쓰게 한다."""
+    return current_law.amended_block((triaged.get("triage") or {}).get("current_law"))
+
+
 def _book_all(triaged: dict, ident: dict) -> str:
     """사실 확인·방법 결정이 읽는 절: 목차에서 고른 판단 절 전부(칸·단가 절은 계산 단계에서)."""
     from backend.nabo_style import guidebook
@@ -1533,13 +1662,15 @@ def _settle(pdf: bytes, raw: str, operative: str, ident: dict, cutoff: str, tria
     ids = {f["clause_id"] for f in fiscal}
     asked = [q for q in tri["questions"] if q.get("factor") in ids] if "questions" in tri else None  # 1차 판정이 함께 적은 질문
     log("inquiry", "running", "1차 판정이 확인할 사실을 적지 않아 사실 확인을 건너뜀" if asked == [] else
-        f"AI({MODEL})가 판정 전에 확인할 사실(유사·전신 기구, 조례, 부처 용역 등)을 찾는 중", None)
-    facts, problems, usage = inquiry.run(gpt, fiscal, guide, bill, cutoff, text, operative, pdf=pdf, asked=asked)
+        f"AI가 판정 전에 확인할 사실(유사·전신 기구, 조례, 부처 용역 등)을 찾는 중", None)
+    # '의안 본문' 인용은 제안이유·신구조문대비표까지 의안 문서 전체에서 찾는다(제안이유의 노선 연장·현황 수치도 의안이 밝힌 사실)
+    facts, problems, usage = inquiry.run(gpt, fiscal, guide, bill, cutoff, text, raw or operative, pdf=pdf, asked=asked,
+                                         law=tri.get("current_law"))
     triaged["facts"] = facts
     triaged.setdefault("usage", []).extend(usage)
     log("inquiry", "done", f"확인한 사실 {len(facts)}개(찾음 {sum(x['found'] for x in facts)}개)"
         + (f" · 출처 검증 실패 {len(problems)}건은 '확인 불가'로" if problems else ""), dict(facts=facts, problems=problems))
-    log("method", "running", f"AI({MODEL})가 요인별 최종 판정과 기구별 추계 방법을 정하는 중", None)
+    log("method", "running", f"AI가 요인별 최종 판정과 기구별 추계 방법을 정하는 중", None)
     ans, problems, usage = method.run(gpt, tri, inquiry.table_block(facts), guide, bill, cutoff, text, pdf=pdf)
     triaged["usage"].extend(usage)
     if ans is None:
@@ -1805,11 +1936,11 @@ def _committee_design(pdf: bytes, operative: str, ident: dict, cutoff: str, comm
                       log: Log, bodies: list[dict] | None = None, period: tuple | None = None) -> dict | None:
     """위원회 칸(지급인원·회의 횟수·단가)을 AI가 근거와 함께 채우고 코드가 검증 — 못 넘으면 None(미산출로 남음)."""
     from backend.nabo_style import committee_calc
-    log("committee", "running", f"AI({MODEL})가 위원회 {len(committees)}개의 지급인원·회의 횟수·단가를 정하는 중", None)
+    log("committee", "running", f"AI가 위원회 {len(committees)}개의 지급인원·회의 횟수·단가를 정하는 중", None)
     prompt = committee_calc.prompt(ident["bill_no"], cutoff, committees, operative,
                                    triaged["triage"].get("precedents"), ident.get("committee", ""),
                                    law=ident.get("title", ""), guide_text=_book_committee(triaged, ident), period=period)
-    prompt += _method_table(bodies, triaged, "수당 산식")
+    prompt += _method_table(bodies, triaged, "수당 산식") + _law_full(triaged)
     span = period[:2] if period else None
     ans, info = gpt("committee_design", prompt, committee_calc.SCHEMA, pdf=pdf)
     problems = committee_calc.check(ans, committees, operative, bodies=bodies, period=span)
@@ -1894,17 +2025,52 @@ LUMP_MORE_PROMPT = """당신은 NABO 비용추계 담당자입니다. 아래 총
 - 없으면 ok=false, more_queries에 다른 검색어 2~6개 — 기구의 다른 이름(일몰 전 이름 '안전운임' ↔ 새 이름 '표준운임'), 세부사업명,
   '집행액'·'운영비'·'예산' 같은 말, 짧은 단어 1~3개짜리로(공백으로 구분된 단어는 모두 포함되어야 검색됨). why에 지금 후보가 왜 안 맞는지.
 - 부처만 아는 값이라 공개 자료에 원래 없다고 판단되면 ok=false, more_queries=[], why에 이유.
+- 시설·기관 수가 필요한 요인(설치·배치·지원 대상 시설 수): 원장에 전국 시설 수 공식 통계가 해마다 한 행씩 있습니다(최신 해만 후보로 나옴) —
+  '유치원·초등학교·중학교·고등학교·특수학교 학교 수(원아·학생·교원 수)', '고등교육기관(대학) 학교 수', '어린이집 수',
+  '요양기관(병원·의원·보건소·약국) 수'(설립 전체·국립·공립), '노인복지시설 시설 수'(경로당·노인복지관·노인요양시설 등).
+  검색어 예: '경로당 수', '초등학교 학교 수', '어린이집 수', '요양기관 수 공립'.
 
 {factors}
 
 === 지금 후보 ===
 {rows}
 """
+TAX_BASE_QUERIES = {"소득세": ["근로소득 실효세율", "종합소득 실효세율", "근로소득 연말정산 과세표준 1인당 총급여 구간별", "종합소득세 신고 과세표준 1인당 종합소득금액 구간별",
+                              "NABO 전망 명목임금상승률", "NABO 전망 경상GDP 증가율",
+                              "NABO 전망 명목경제성장률", "NABO 전망 소비자물가상승률"],
+                    "법인세": ["법인세 실효세율", "nts_corp_base_H003", "nts_corp_base_H001_T02", "NABO 전망 법인세"], "부가가치세": ["NABO 전망 부가가치세"]}
+# nts_corp_base_H003·H001_T02: 법인세 과세표준 구간별 과세표준·신고법인 수(이름은 구간표마다 '과세표준'이 들어가 ID로 찾음)
+# NABO 전망 행: 세법 추계서는 기준연도 세수효과를 국회예산정책처 세목·거시 전망 증감률로 늘린다(정답지 인용 전망, answer_rows)
+
+
+def _tax_base_queries(title: str) -> list[str]:
+    """법 이름의 세목 실효세율만 기본으로(소득세법 의안에 법인세·연금 실효세율이 섞이지 않게). 조특법 등 세목이 법 이름에 없으면
+    소득세·법인세 둘 다. 세목별 세수(24행)는 기본으로 싣지 않는다 — 후보 40칸에서 조세지출 실적 행이 밀려서, 재검색으로만."""
+    hit = [q for k, qs in TAX_BASE_QUERIES.items() if k in title for q in qs]
+    return hit or [q for qs in TAX_BASE_QUERIES.values() for q in qs]
+TAX_TABLES_HINT = """
+※ 세수 요인: 원장에는 국세청 「국세통계연보」 구간표가 해마다 한 행씩 있습니다(발의일 직전 최신 해만 후보로 나옴). 검색어는 행 이름의 낱말로:
+- '근로소득 연말정산 <항목> 인원 / 금액 / 1인당 평균 금액 — 총급여 구간별'(항목: 과세대상근로소득(총급여)·비과세 식대·자녀 세액공제·
+  교육비·의료비·월세액·기부금·보험료 세액공제·신용카드 등 소득공제·인적공제·과세표준·산출세액·결정세액 등), '근로소득 실효세율(결정세액÷총급여)'
+- '근로소득 연말정산 <항목> — 과세표준 구간별', '종합소득세 신고 <항목> — 종합소득금액 구간별 / 과세표준 구간별', '종합소득 실효세율'
+- '법인세 신고 <수입금액·소득금액·과세표준·총부담세액> — 과세표준 구간별 / 수입금액 구간별 / 법인규모별', '법인세 실효세율'
+- '연금소득 연말정산 <인원·총연금액·소득세 결정세액> — 총연금수령액 구간별', '국세 세수 실적 <세목> 징수액'
+- 연도별 '<항목> 합계 추이 — 2014~<해>년 귀속/신고'(구간표 합계의 연도 계열: 공제 인원·공제액 연평균 증가율용, 근로소득은 '(결정세액 있는 자)' 계열도)
+- 'NABO 전망 <법인세 증감률·부가가치세수 증감률·명목임금상승률·경상GDP 증가율·명목경제성장률·소비자물가상승률·명목 민간소비 증감률>(<전망 연월>)'
+  (앞선 추계서가 인용한 국회예산정책처 전망: 기준연도 세수효과를 늘리는 증가율로 씀)
+"""
 LUMP_MORE_SCHEMA = _obj({"factors": ARR(_obj({"factor": S, "ok": B, "more_queries": ARR(S), "why": S}))})
 
 
 def _lump_keep(r: dict) -> bool:
-    return bool(re.search(r"원|KRW|%", r.get("unit") or ""))
+    """금액·비율 행 — 세법 구간표(국세통계연보)는 인원 행도(구간별 인원 × 1인당 금액 × 실효세율로 세수 효과를 잡는다)."""
+    return bool(re.search(r"원|KRW|%", r.get("unit") or "")) or (r.get("indicator") or "").startswith(YEARLY_TABLES)
+
+
+def _lump_keep_any(r: dict) -> bool:
+    """AI·교훈이 이름을 대고 다시 찾는 행은 단위를 가리지 않는다 — 곱하는 칸(multipliers)은 1인당 면적(㎡)·안장률·사망률·
+    인원처럼 금액이 아닌 값이다(산업안전보건청: '1인당 사무실 면적'을 찾았는데 ㎡ 행이 금액 거름망에 걸려 면적 0으로 남음)."""
+    return True
 
 
 def _lump_line(r: dict) -> str:
@@ -1914,25 +2080,40 @@ def _lump_line(r: dict) -> str:
             + (f" | {r['scope']}" if r.get("scope") else ""))
 
 
-def _lump_ledger(factors: list[dict], ident: dict, cutoff: str, log: Log) -> dict[str, dict]:
-    """원장 후보: 코드 검색(요인 제목 + 늘 쓰는 계열) → AI가 모자란 요인의 검색어를 바꿔 한 번 더. 웹은 그 다음 설계 단계에서."""
+def _lump_ledger(factors: list[dict], ident: dict, cutoff: str, log: Log, taxed: bool = False,
+                 hint: str = "", lesson_queries: list[str] | None = None) -> dict[str, dict]:
+    """원장 후보: 코드 검색(요인 제목 + 늘 쓰는 계열) → AI가 모자란 요인의 검색어를 바꿔 한 번 더. 웹은 그 다음 설계 단계에서.
+    세수 요인이 있으면 국세통계연보 구간표의 실효세율·세목별 세수를 기본으로 싣고, 재검색 AI에게 표 이름 형식을 알려 준다."""
     queries = list(LUMP_BASE_QUERIES)
+    # 세수 요인의 기본 행(실효세율·NABO 세목 전망)은 자리를 따로 둔다: 한 목록에서 순위를 매기면 늘 싣는 계열(위원회 단가 등)의
+    # 검색어에 더 많이 걸린 행이 40칸을 채워 잘린다(2217206: 법인세 전망 행이 후보에 없어 앞선 추계서 결과를 그대로 옮김)
+    rows = {r["id"]: r for q in (_tax_base_queries(ident.get("title") or "") if taxed else [])
+            for r in candidates([q], cutoff, ident["bill_no"], 4, keep=_lump_keep)}  # 검색어마다 4칸(서로 밀어내지 않게)
     for f in factors:
         words = [w for w in re.findall(r"[가-힣A-Za-z]{2,}", re.sub(r"\(.*?\)|안\s*제\d+조\S*", " ", f.get("title", "")))
                  if w not in ("설치", "운영", "등", "및", "관한", "신설")]
         queries += [w for w in words if len(w) >= 4] + ([" ".join(words[:2])] if len(words) >= 2 else [])
-    rows = {r["id"]: r for r in candidates(list(dict.fromkeys(queries)), cutoff, ident["bill_no"], 40, keep=_lump_keep)}
+    for r in candidates(list(dict.fromkeys(queries)), cutoff, ident["bill_no"], 40, keep=_lump_keep):
+        rows.setdefault(r["id"], r)
+    for q in lesson_queries or []:  # 교훈이 쓰라는 지표(건설공사비지수·안장률 등): 검색어마다 3칸
+        for r in candidates([q], cutoff, ident["bill_no"], 3, keep=_lump_keep_any):
+            rows.setdefault(r["id"], r)
     shown = "\n".join(f"- {f['clause_id']} {f.get('title', '')}: {f.get('content', '')[:200]}" for f in factors)
     more, info = gpt("lump_more", LUMP_MORE_PROMPT.format(cutoff=cutoff, factors=shown,
-                                                          rows="\n".join(map(_lump_line, rows.values())) or "(없음)"),
-                     LUMP_MORE_SCHEMA)
+                                                          rows="\n".join(map(_lump_line, rows.values())) or "(없음)")
+                     + (TAX_TABLES_HINT if taxed else "")
+                     # 정답지 교훈이 쓰라는 값(건설공사비지수·안장률 등)을 재검색어로 찾게 한다 — 후보에 없으면 설계가 못 쓴다
+                     + (hint and "\n\n아래 교훈이 쓰는 지표·단가가 후보에 없으면 그 이름으로도 검색어를 내세요." + hint), LUMP_MORE_SCHEMA)
     added = 0
     for m in more["factors"]:
         if not m["ok"] and m["more_queries"]:
-            for r in candidates(m["more_queries"], cutoff, ident["bill_no"], 14, keep=_lump_keep):
-                if r["id"] not in rows:
-                    rows[r["id"]] = r
-                    added += 1
+            # 검색어마다 자리를 따로 준다: 한 목록에서 순위를 매기면 흔한 검색어(소비자물가 전망 등)에 걸린 행이 14칸을 다 채워
+            # 정작 이 요인의 행(안장률·건설공사비지수)이 빠진다(국립묘지 안장대상 확대 의안)
+            for q in dict.fromkeys(m["more_queries"]):
+                for r in candidates([q], cutoff, ident["bill_no"], 5, keep=_lump_keep_any):
+                    if r["id"] not in rows:
+                        rows[r["id"]] = r
+                        added += 1
     log("lump", "running", f"원장 후보 {len(rows)}개(AI 재검색 +{added})", dict(more=more, usage=info.get("usage"),
                                                                     rows=[_brief(r) for r in rows.values()]))
     return rows
@@ -1962,21 +2143,27 @@ def _run_lump(pdf: bytes, operative: str, ident: dict, cutoff: str, factors: lis
     코드가 출처·공개일·인용 숫자를 검증한다. 기준 금액은 원장 → 웹 → 부처 자료 요청 순서로 찾는다.
     검증을 끝내 못 넘으면 None — 그 요인은 미산출로 남는다."""
     from backend.nabo_style import committee_calc
-    log("lump", "running", f"총액형 요인 {len(factors)}개의 기준 금액을 원장에서 찾는 중", None)
-    rows = _lump_ledger(factors, ident, cutoff, log)
-    log("lump", "running", f"AI({MODEL})가 총액형 요인 {len(factors)}개의 기준 금액·수량·비율을 근거와 함께 정하는 중", None)
     from backend.nabo_style import method as _method
     effects = {f["clause_id"]: f.get("effect") for f in (triaged.get("triage") or {}).get("factors") or []}
     taxed = (any(b.get("method") == _method.TAX for b in bodies or [])  # 세법 추계서는 감면 실적·증가율·징수 시기 문장을 본다
              or any((f.get("effect") or effects.get(f["clause_id"])) == "수입감소" for f in factors))
+    log("lump", "running", f"총액형 요인 {len(factors)}개의 기준 금액을 원장에서 찾는 중", None)
+    lessons = precedents.method_lessons_block(operative, cutoff, ident["bill_no"])
+    rows = _lump_ledger(factors, ident, cutoff, log, taxed=taxed, hint=lessons,
+                        lesson_queries=precedents.lesson_queries(operative, cutoff, ident["bill_no"]))
+    log("lump", "running", f"AI가 총액형 요인 {len(factors)}개의 기준 금액·수량·비율을 근거와 함께 정하는 중", None)
     twins = committee_calc._twins_block(committee_calc.twin_premises(triaged["triage"].get("precedents") or [],
                                                                      factors, ident["bill_no"], cutoff,
                                                                      law=ident.get("title", ""), k=3 if not taxed else 2,
                                                                      premise=committee_calc.TAX_PREMISE if taxed
-                                                                     else committee_calc.PREMISE))
+                                                                     else committee_calc.LUMP_PREMISE))
     prompt = lump.prompt(ident["bill_no"], cutoff, factors, operative, twins,
                          ledger="\n".join(map(_lump_line, rows.values())))
-    prompt += _nearest_block(triaged, {f["clause_id"] for f in factors}, cutoff)
+    prompt += _nearest_block(triaged, {f["clause_id"] for f in factors}, cutoff) + _law_full(triaged)
+    # 정답지에서 배운 산식·숫자 교훈(키워드가 모두 든 의안, 발의일 이전 회답만): 현금 경로뿐 아니라 총액형 설계에도 싣는다
+    prompt += lessons
+    if any(f.get("cost_type") == "세외수입" for f in factors):  # 수수료·사용료 면제: 건당 금액은 하위법령에 있다(부처 자료 아님)
+        prompt += current_law.fee_block(ident.get("title", ""), cutoff)
     if cutoff != ident.get("propose_date"):  # 발의 전에 의뢰해 회답일이 이미 확인된 의안: 발의일 + 1개월 가정을 쓰지 않는다
         prompt += (f"\n\n※ 이 의안은 발의 전 사전 회답일이 {cutoff}로 확인됩니다(실제 발의일 {ident.get('propose_date')}). "
                    f"추계기간 시작연도 규칙의 회답일은 가정하지 말고 {cutoff}를 그대로 씁니다.")
@@ -1987,14 +2174,15 @@ def _run_lump(pdf: bytes, operative: str, ident: dict, cutoff: str, factors: lis
         prompt += ("\n- 계획·조사 용역 단가는 가이드북 절이 정한 방법(가장 비슷한 1건, 소관 부처 최근 n건 평균 등)이 있으면 "
                    "위 '4건·2건 평균' 대신 그 방법을 따릅니다(analogs 1~5건). 주기·첫해 계상도 그 절을 따릅니다.")
     ans, info = gpt("lump_design", prompt, lump.SCHEMA, web=True, pdf=pdf)
+    law_ok = operative + " " + current_law.amended_text((triaged.get("triage") or {}).get("current_law"))  # 현행 쪽 문장은 현행 전문에서도
     lump.normalize(ans, factors)
-    problems = lump.check(ans, factors, cutoff, rows, operative, bodies=bodies)
+    problems = lump.check(ans, factors, cutoff, rows, law_ok, bodies=bodies)
     if problems:
         log("lump", "running", f"검증 실패 {len(problems)}건 → AI에 되돌려 다시 작성시키는 중", dict(problems=problems))
         ans, info = gpt("lump_design", prompt + "\n\n=== 이전 답의 검증 실패(고쳐서 다시 작성) ===\n"
                         + "\n".join(problems), lump.SCHEMA, web=True, pdf=pdf)
         lump.normalize(ans, factors)
-        problems = lump.check(ans, factors, cutoff, rows, operative, bodies=bodies)
+        problems = lump.check(ans, factors, cutoff, rows, law_ok, bodies=bodies)
         saved = lump.salvage(ans, problems, factors, cutoff, rows, operative, bodies=bodies) if problems else None
         if saved:  # 한 항목의 근거 문제로 나머지 요인까지 버리지 않는다
             ans, dropped = saved
@@ -2002,12 +2190,14 @@ def _run_lump(pdf: bytes, operative: str, ident: dict, cutoff: str, factors: lis
             problems = []
     if not problems:
         lump.attach_rows(ans, rows)
-        lump.apply_studies(ans)
+        lump.apply_studies(ans, rows)
     triaged.setdefault("usage", []).append(info.get("usage"))
     if problems:
         log("lump", "error", "총액형 설계가 검증을 통과하지 못했어요 — 해당 요인은 미산출로 남깁니다", dict(problems=problems))
         return None
-    known = sum(it["amount_won"] > 0 for it in ans["items"])
+    # 기준 금액은 있어도 곱하는 칸(인원·비율 등)이 부처 자료로 비어 있으면 금액이 0이니 '부처 자료 요청'으로 센다
+    known = sum(it["amount_won"] > 0 and it.get("quantity", 1) and it.get("ratio", 1)
+                and all(m.get("value") for m in it.get("multipliers") or []) for it in ans["items"])
     log("lump", "done", f"항목 {len(ans['items'])}개(기준 금액 확인 {known}개 · 부처 자료 요청 {len(ans['items']) - known}개)"
         + (f" · 제외 {len(ans['not_estimated'])}개" if ans["not_estimated"] else ""), dict(design=ans, usage=info.get("usage")))
     return ans
@@ -2041,10 +2231,11 @@ def _run_committee(pdf: bytes, operative: str, ident: dict, cutoff: str, decisio
                    triaged: dict, log: Log, lump_ans: dict | None = None) -> dict:
     """위원회·협의체 요인: AI가 기구별 칸을 근거와 함께 채우고, 코드가 검증·계산한다."""
     from backend.nabo_style import committee_calc
-    log("clauses", "running", f"AI({MODEL})가 위원회 {len(committees)}개의 기구별 지급인원·회의 횟수·단가를 근거와 함께 정하는 중", None)
+    log("clauses", "running", f"AI가 위원회 {len(committees)}개의 기구별 지급인원·회의 횟수·단가를 근거와 함께 정하는 중", None)
     prompt = committee_calc.prompt(ident["bill_no"], cutoff, committees, operative,
                                    triaged["triage"].get("precedents"), ident.get("committee", ""),
                                    law=ident.get("title", ""), guide_text=_book_committee(triaged, ident))
+    prompt += _law_full(triaged)
     ans, info = gpt("committee_design", prompt, committee_calc.SCHEMA, pdf=pdf)
     problems, retried = committee_calc.check(ans, committees, operative), False
     if problems:
@@ -2162,8 +2353,10 @@ def _latest_year(row: dict) -> int | None:
 
 
 def _phase_on_gap(design: dict, groups: list, years: list, checks: list) -> None:
-    """A phased raise toward a formula amount, net of the subtracted current amount, as NABO phases it:
-    the target-year gap (목표 − 현행) × 1/3, 2/3, 3/3 (2206065: 112·225·337천원 = 337천원 × k/3, 1/1건 — 약한 근거)."""
+    """A phased raise toward a formula amount, net of the subtracted current amount, when the AI wrote the phase as
+    fractions of the target (목표 비율 × 1/3·2/3·3/3): the target-year gap (목표 − 현행) × 1/3, 2/3, 3/3
+    (2206065: 112·225·337천원 = 337천원 × k/3). 비율을 그 해 기준금액에 직접 곱하는 단계(2211360: 30%·35%·40%)는
+    그대로 둔다 — 국회예산정책처 같은 제도 2건이 1:1로 갈려 가장 비슷한 선례를 AI가 고른다."""
     by_name = {g["name"]: g for g in groups}
     for d in design["groups"]:
         new = by_name.get(d["name"])
@@ -2177,8 +2370,10 @@ def _phase_on_gap(design: dict, groups: list, years: list, checks: list) -> None
             continue
         steps = sorted((x["year"], x["ratio"]) for x in d["amount_phase"])
         r0 = steps[0][1] - (steps[-1][1] - steps[0][1]) / (len(steps) - 1)
+        # 0.133333·0.266667·0.4 → r0 = −5e-7(반올림): 목표의 1/3·2/3·3/3로 적은 단계다. r0가 0이 아니면(30%·35%·40%) 직접 비율
+        r0 = 0.0 if abs(r0) < 1e-3 else r0
         low, last = d["amount_ratio"], steps[-1][0]
-        if not (0 <= r0 < low) or str(last) not in new["amount"]["min"]:
+        if r0 != 0.0 or str(last) not in new["amount"]["min"]:
             continue
         frac = {str(y): (r - r0) / (low - r0) for y, r in steps}
         c = lambda k, y: cur["amount"][k].get(str(y), 0) if isinstance(cur["amount"][k], dict) else cur["amount"][k]
@@ -2523,18 +2718,27 @@ def build_spec(design: dict, picks: dict, found: dict, split_cands: list, ident:
             elif kept:
                 out["rate"] = dict(ledger_id=kept[0], extra=kept[1:], why=p.get("rate_why", ""),
                                    trend_years=p.get("rate_trend_years") or 0)
+        # 근거 고르기 AI가 첫 비율(rate_ledger_id)을 비우고 뒤에 곱할 비율(집행계수 등)만 골랐으면 첫 비율이 없는 것이다 —
+        # 뒤 비율만 곱하면 모집단 전체가 대상이 된다(2215965: 출국 아동 비중 없이 0~7세 전체 × 집행계수 → 11.5조)
+        primary_missing = bool(g["needs_rate"] and out.get("rate") and not p.get("rate_ledger_id")
+                               and not out["recipients"].get("succession"))
         # a group that needs a share of its population (다자녀 가구 비율, 연령 비율) but got none must not count the
         # whole population (2208749: 0~17세 전체 × 10만원 → 35.5조 vs 24.0조); a missing 집행률 only rounds down a little
-        if (g["needs_rate"] and not out.get("rate") and not out["recipients"].get("succession")
+        if (g["needs_rate"] and (not out.get("rate") or primary_missing) and not out["recipients"].get("succession")
                 and out["recipients"].get("grade") not in ("missing", "user") and not out["recipients"].get("lump")
                 and "user" not in (out["recipients"].get("grade") or "")):
             share = [q for q in g["rate_queries"] if not re.search(r"집행|지급률|수령률|수급률|이용률|신청률|탈락|이탈|정착률|유지율", q)]
             # 2211080: the picked row (배우자 생계지원금 대상자 수) already holds the 저소득 share
-            if share and re.search(r"이미.{0,40}(반영|곱|포함|적용|한정)|다시\s*곱하지", p.get("rate_why", "")):
+            # 인원 행이 이미 집단 그 자체인지는 근거 선택 AI가 판단한다(rate_in_people) — 옛 답은 설명 문구로 본다
+            if share and (p.get("rate_in_people")
+                          or re.search(r"이미.{0,40}(반영|곱|포함|적용|한정)|다시\s*곱하지", p.get("rate_why", ""))):
                 checks.append(dict(item=f"{g['name']} 비율", ok=True,
                                    text=f"인원 행에 비율이 이미 반영됨(AI 설명: {p['rate_why'][:60]}) — 출처 행 확인"))
-            elif share:
-                reason = f"비율({' / '.join(share)})이 필요한 그룹인데 비율 행이 없음 → 전체 인원을 그대로 쓰면 과대 · 비율 필요"
+            elif share or primary_missing:
+                reason = (f"곱해야 할 첫 비율({' / '.join(share) or '집단 비율'})을 근거 고르기에서 찾지 못함 — "
+                          f"뒤 비율({out['rate']['ledger_id']})만 곱하면 전체 인원이 대상이 되어 과대 · 비율 필요" if primary_missing else
+                          f"비율({' / '.join(share)})이 필요한 그룹인데 비율 행이 없음 → 전체 인원을 그대로 쓰면 과대 · 비율 필요")
+                out.pop("rate", None)
                 checks.append(dict(item=g["name"], ok=False, text=reason))
                 needs.append(dict(name=g["name"], who=g["who"], reason=reason, sign=g["sign"], queries=g["rate_queries"]))
                 out["recipients"] = dict(value=0, grade="missing", source=f"근거 없음 — {reason}",

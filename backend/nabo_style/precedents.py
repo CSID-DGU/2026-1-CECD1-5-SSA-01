@@ -271,15 +271,25 @@ def _method_lessons() -> tuple[dict, ...]:
                  for x in json.loads(METHOD_LESSONS.read_text(encoding="utf-8")))
 
 
+def method_lessons(text: str, cutoff: str, bill_no: str, k: int = 3) -> list[dict]:
+    """Lessons shown to this bill: all key words in the bill text, answer replied before the cutoff."""
+    flat = re.sub(r"\s+", "", text)
+    return [x for x in _method_lessons() if x["bill_no"] != bill_no and x["reply_date"] and x["reply_date"] < cutoff
+            and all(w in flat for w in x.get("keys") or [])][:k]
+
+
+def lesson_queries(text: str, cutoff: str, bill_no: str) -> list[str]:
+    """원장 검색어: 교훈이 쓰라는 지표·단가 이름(교훈에 적어 둔 queries) — 재검색 AI가 빠뜨려도 후보에 오르게 한다."""
+    return list(dict.fromkeys(q for x in method_lessons(text, cutoff, bill_no) for q in x.get("queries") or []))
+
+
 def method_lessons_block(text: str, cutoff: str, bill_no: str, k: int = 3) -> str:
     """How NABO built the formula or picked a number on a similar bill where we went wrong (산식·숫자 단계,
     발의일 이전 회답만) — the answer key is usually right, so the method is shown to the next similar bill.
     A lesson applies only when all its key words are in the bill (글자 유사도는 무관한 의안도 0.45까지 나옴)."""
-    flat = re.sub(r"\s+", "", text)
-    hits = [x for x in _method_lessons() if x["bill_no"] != bill_no and x["reply_date"] and x["reply_date"] < cutoff
-            and all(w in flat for w in x.get("keys") or [])]
+    hits = method_lessons(text, cutoff, bill_no, k)
     lines = [f"- [{x['title']}] ({x['bill_no']}, 회답 {x['reply_date']}) 조건: {x['condition']} → {x['lesson']}"
-             for x in hits[:k]]
+             for x in hits]
     return ("\n\n=== 비슷한 의안에서 국회예산정책처가 쓴 방법(정답지에서 배운 것 — 조건이 맞으면 따르세요) ===\n" + "\n".join(lines)) if lines else ""
 
 

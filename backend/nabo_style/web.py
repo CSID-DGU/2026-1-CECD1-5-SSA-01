@@ -9,6 +9,7 @@ before the bill was proposed.
   GET /api/nabo/ledger?q=TEXT&cutoff=DATE  → reference-ledger rows public on/before cutoff
   POST /api/nabo/ai/run {bill_no | pdf_b64, filename} → job id (GPT pipeline, ai_pipeline.py)
   GET /api/nabo/ai/job/{id}                → step events + normalised case when finished
+  GET /api/nabo/ai/jobs                    → ids of runs still in progress (check before restarting)
   POST /api/nabo/ai/recompute {job|run_id, overrides} → recalculated case, no model call
   POST /api/nabo/ai/edit {run_id, instruction} → AI가 초안을 고침(값은 다시 계산, 문장은 문단만) · /edit/undo 되돌리기
   GET /api/nabo/ai/samples · /api/nabo/ai/run/{run_id} → sample bills, saved runs for replay
@@ -17,6 +18,7 @@ Run: python3 -m backend.nabo_style.web   (port NABO_WEB_PORT, default 8010)
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -217,6 +219,16 @@ SAMPLES = (("2200563", "민생회복지원금 지급 특별법안", "1인당 25�
            ("2211090", "청년농어민기본소득법안", "40세 미만 농어민 월 30만원"),
            ("2212323", "농어촌기본소득법안", "읍·면 주민 연 360만원"),
            ("2200037", "전국민 민생회복지원금 특별조치법안", "1인당 25~35만원"))
+# 추계 내역 '시연' 탭에 이 순서로 보일 실행(종류별 대표 사례). 실행 파일 단위로 고정해서
+# 같은 의안을 다시 돌려도 시연 화면은 바뀌지 않는다.
+SHOWCASE = (("2217213_20261127-165633", "미첨부 3호"),
+            ("2217346_20261201-220545", "미첨부 3호"),
+            ("2212064_20261127-172549", "미첨부 3호"),
+            ("2209236_20261201-220615", "부처 자료 요구"),
+            ("2210787_20261201-220330", "미대상"),
+            ("2211194_20261201-222404", "추계 · 세수"),
+            ("2200563_20261201-225149", "추계 · 현금 지원"),
+            ("2214255_20261124-223100", "추계 · 지자체 계획·교육"))
 
 
 def _ai_tokens(spec: dict, sources: list[dict]) -> list[dict]:
@@ -322,7 +334,7 @@ def ai_case(out: dict) -> dict:
     design = state.get("design") or {}
     return dict(
         id=f"ai:{ident['bill_no'] or 'upload'}", label=ident.get("title") or _meta(ident["bill_no"]).get("bill_name") or design.get("bill_title", ""), sub="AI 파이프라인 실행",
-        blind=dict(nabo_style=f"AI({state['model']})가 이 의안 추계서를 보지 않고 실행", erce="—"),
+        blind=dict(nabo_style="AI가 이 의안 추계서를 보지 않고 실행", erce="—"),
         bill=dict(no=ident["bill_no"] or "업로드",
                   title=ident.get("title") or _meta(ident["bill_no"]).get("bill_name") or design.get("bill_title", ""),
                   proposer=ident.get("proposer"), propose_date=cutoff, committee=ident.get("committee")),
@@ -436,6 +448,8 @@ def _with_docs(decision: dict | None, own: str = "", cutoff: str = "") -> dict |
     """
     if not decision:
         return decision
+    from backend.nabo_style.triage import settle
+    decision = settle(decision)
     seen: dict[str, dict] = {}
     docs = lambda b: seen.setdefault(b, _bill_docs(b))  # noqa: E731
     book = _book_rules(own, cutoff)
@@ -523,10 +537,12 @@ def _start_job(pdf: bytes, filename: str) -> str:
             if "state" not in out:
                 job.update(status=out["status"], error=out.get("reason") or "; ".join(out.get("problems", [])))
                 return
+            log("draft", "running", "초안을 만드는 중", None)
             run_id = _save_run(out, pdf)
             case = triage_case(out["state"]) if out["state"].get("kind") == "triage" else ai_case(out)
             case["ai"]["run_id"] = run_id
             _with_run(case, run_id)
+            log("draft", "done", "초안 완료", None)
             job.update(out=out, case=case, run_id=run_id, status=out["status"])
         except Exception as exc:  # noqa: BLE001 — shown on the page
             job.update(status="error", error=f"{type(exc).__name__}: {exc}")
@@ -570,7 +586,7 @@ def save_overrides(run_id: str, overrides: dict) -> dict:
 
 
 def report_page(run_id: str) -> tuple[str, dict]:
-    """저장된 실행 하나의 초안 HTML(화면·Word·hwpx가 모두 이 한 벌에서 나온다)."""
+    """저장된 실행 하나의 초안 HTML(화면·hwpx·pdf가 모두 이 한 벌에서 나온다)."""
     from backend.nabo_style.ai_pipeline import compute
     from backend.nabo_style.report import build, build_reply
     saved = _read(RUNS / f"{run_id}.json")
@@ -584,21 +600,45 @@ def report_page(run_id: str) -> tuple[str, dict]:
     return build(case, saved["state"]), case
 
 
-def ai_runs() -> list[dict]:
+def _run_row(f: Path, d: dict) -> dict:
+    """추계 내역 목록의 한 줄."""
     from backend.nabo_style.ai_pipeline import compute
-    out = []
+    from backend.nabo_style.triage import settle
+    st = d["state"]
+    if "summary" not in d:  # runs saved before summaries existed
+        d["summary"] = _summary(compute(st, d.get("overrides")))
+        f.write_text(json.dumps(d, ensure_ascii=False, default=str), encoding="utf-8")
+    return dict(run_id=f.stem, bill_no=st["ident"]["bill_no"],
+                title=(st["ident"].get("title") or _meta(st["ident"]["bill_no"]).get("bill_name")
+                       or st.get("design", {}).get("bill_title") or "업로드 의안"),
+                proposer=st["ident"].get("proposer"), propose_date=st["cutoff"],
+                created=d.get("created"), reconstructed=d.get("reconstructed", False),
+                asks=len((settle(st.get("decision")) or {}).get("asks") or []),
+                model=st.get("model"), **d["summary"])
+
+
+def ai_runs(latest: bool = False) -> list[dict]:
+    """latest=True: 같은 의안을 여러 번 돌렸으면 가장 최근 실행만 목록에 (옛 실행 파일은 그대로, 링크로는 열림)."""
+    out, seen = [], set()
     for f in sorted(RUNS.glob("*.json"), key=lambda p: p.stem.split("_")[-1], reverse=True) if RUNS.exists() else []:
         d = _read(f)
-        st = d["state"]
-        if "summary" not in d:  # runs saved before summaries existed
-            d["summary"] = _summary(compute(st, d.get("overrides")))
-            f.write_text(json.dumps(d, ensure_ascii=False, default=str), encoding="utf-8")
-        out.append(dict(run_id=f.stem, bill_no=st["ident"]["bill_no"],
-                        title=(st["ident"].get("title") or _meta(st["ident"]["bill_no"]).get("bill_name")
-                               or st.get("design", {}).get("bill_title") or "업로드 의안"),
-                        proposer=st["ident"].get("proposer"), propose_date=st["cutoff"],
-                        created=d.get("created"), reconstructed=d.get("reconstructed", False),
-                        model=st.get("model"), **d["summary"]))
+        bill = d["state"]["ident"].get("bill_no")
+        if latest and bill:
+            if bill in seen:
+                continue
+            seen.add(bill)
+        out.append(_run_row(f, d))
+    # 목록은 최신 실행이 맨 위(방금 돌린 추계가 바로 보이게). 종류별 대표 사례는 '시연' 탭(SHOWCASE)
+    return out
+
+
+def showcase_runs() -> list[dict]:
+    """'시연' 탭: SHOWCASE 순서대로, 종류 이름(showcase)을 붙여서."""
+    out = []
+    for run_id, label in SHOWCASE:
+        f = RUNS / f"{run_id}.json"
+        if f.exists():
+            out.append(dict(_run_row(f, _read(f)), showcase=label))
     return out
 
 
@@ -615,6 +655,8 @@ def ledger_rows(rows: list[dict], cutoff: str) -> list[dict]:
 
 STATIC = ROOT.parent / "frontend/dist-nabo"
 ACCESS_KEY = os.getenv("NABO_ACCESS_KEY", "")
+# 쿠키에는 비밀번호 대신 해시를 담는다 — 헤더는 latin-1만 되므로 한글 비밀번호도 로그인되게.
+ACCESS_TOKEN = hashlib.sha256(ACCESS_KEY.encode("utf-8")).hexdigest() if ACCESS_KEY else ""
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml",
          ".json": "application/json", ".png": "image/png", ".ico": "image/x-icon"}
 LOGIN = """<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -626,7 +668,8 @@ input{width:100%;box-sizing:border-box;padding:12px;border:1px solid #e2e6ee;bor
 button{margin-top:12px;width:100%;padding:12px;border:0;border-radius:10px;background:#2563eb;color:#fff;font-weight:700;font-size:15px;cursor:pointer}
 .err{color:#dc2626;font-size:13px;margin:10px 0 0}</style></head><body>
 <form method="post" action="/login"><h1>₩ 법안 비용추계 자동화</h1><p>접속 비밀번호를 입력하세요.</p>
-<input type="password" name="key" autofocus placeholder="비밀번호">__ERR__<button>들어가기</button></form></body></html>"""
+<input type="password" name="key" autofocus placeholder="비밀번호"><input type="hidden" name="h" id="h">__ERR__<button>들어가기</button></form>
+<script>document.getElementById('h').value=location.hash</script></body></html>"""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -635,7 +678,7 @@ class Handler(BaseHTTPRequestHandler):
             return True
         cookies = dict(c.strip().split("=", 1) for c in (self.headers.get("Cookie") or "").split(";") if "=" in c)
         bearer = (self.headers.get("Authorization") or "").removeprefix("Bearer ").strip()
-        return ACCESS_KEY in (cookies.get("nabo_key"), self.headers.get("X-Access-Key"), bearer)
+        return cookies.get("nabo_key") == ACCESS_TOKEN or ACCESS_KEY in (self.headers.get("X-Access-Key"), bearer)
 
     def _html(self, body: str, status: int = 200, headers: dict | None = None) -> None:
         data = body.encode("utf-8")
@@ -657,6 +700,8 @@ class Handler(BaseHTTPRequestHandler):
         data = target.read_bytes()
         self.send_response(200)
         self.send_header("Content-Type", TYPES.get(target.suffix, "application/octet-stream"))
+        if target.suffix == ".html":  # 화면을 다시 빌드하면 그냥 새로고침만으로 새 화면이 뜨게(js·css는 파일명에 해시가 붙음)
+            self.send_header("Cache-Control", "no-cache")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -696,8 +741,9 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/login":
             form = parse_qs(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode("utf-8"))
             if ACCESS_KEY and form.get("key", [""])[0] == ACCESS_KEY:
-                return self._html("", 303, {"Location": "/",
-                                            "Set-Cookie": f"nabo_key={ACCESS_KEY}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"})
+                back = form.get("h", [""])[0]  # 공유 링크(#/runs/…)로 왔으면 로그인 뒤 그 화면으로
+                return self._html("", 303, {"Location": "/" + back if re.fullmatch(r"#/[\w/.\-]*", back, re.A) else "/",
+                                            "Set-Cookie": f"nabo_key={ACCESS_TOKEN}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"})
             return self._html(LOGIN.replace("__ERR__", '<p class="err">비밀번호가 맞지 않아요.</p>'), 401)
         if not self._gate(url):
             return
@@ -719,11 +765,17 @@ class Handler(BaseHTTPRequestHandler):
                 from backend.nabo_style.ledger_search import ask_ai
                 cutoff = body.get("cutoff") or "9999-12-31"
                 rows, how = ask_ai(body.get("q", ""), cutoff)
-                self._json(dict(total=len(ledger.all_rows()), how=how, rows=ledger_rows(rows, cutoff)))
-            elif url.path == "/api/nabo/ledger/web":
+                self._json(dict(total=len(ledger.all_rows()), how=how, rows=ledger_rows(rows, cutoff), web=True))
+            elif url.path == "/api/nabo/ledger/web":  # 사용자가 누를 때만(추계 실행의 웹 끄기와 별개)
                 from backend.nabo_style.ledger_search import web_search
                 hits, how = web_search(body.get("q", ""), body.get("cutoff") or time.strftime("%Y-%m-%d"))
                 self._json(dict(hits=hits, how=how))
+            elif url.path == "/api/nabo/bills/search":
+                from backend.nabo_style.bill_search import search_bills
+                bills, how = search_bills(body.get("q", ""), body.get("cutoff") or "9999-12-31")
+                for b in bills:
+                    b["docs"] = _bill_docs(b["bill_no"])
+                self._json(dict(bills=bills, how=how))
             elif url.path == "/api/nabo/ledger/add":
                 from backend.nabo_style.ledger_search import add_web_row
                 row = add_web_row(body["hit"])
@@ -786,10 +838,14 @@ class Handler(BaseHTTPRequestHandler):
             elif url.path.startswith("/api/nabo/case/") and tail in CASES:
                 self._json(case(tail))
             elif url.path == "/api/nabo/ai/runs":
-                self._json(ai_runs())
+                self._json(ai_runs(latest=True))
+            elif url.path == "/api/nabo/ai/showcase":
+                self._json(showcase_runs())
             elif url.path == "/api/nabo/ai/samples":
                 self._json(dict(samples=[dict(bill_no=b, title=t, sub=d) for b, t, d in SAMPLES
-                                         if (BILLS / b / "bill_text.pdf").exists()], runs=ai_runs()))
+                                         if (BILLS / b / "bill_text.pdf").exists()], runs=ai_runs(latest=True)))
+            elif url.path == "/api/nabo/ai/jobs":  # 진행 중인 추계(서버를 다시 띄우기 전에 확인)
+                self._json(dict(running=[k for k, j in JOBS.items() if j["status"] == "running"]))
             elif url.path.startswith("/api/nabo/ai/job/"):
                 job = JOBS.get(tail)
                 if not job:
@@ -848,8 +904,12 @@ class Handler(BaseHTTPRequestHandler):
                 if fmt == "hwpx":
                     from backend.nabo_style.hwpx import from_html
                     data, ctype, name = from_html(page), "application/hwp+zip", name + ".hwpx"
-                elif fmt == "doc":
-                    data, ctype, name = page.encode("utf-8"), "application/msword", name + ".doc"
+                elif fmt == "pdf":  # 내려받기는 hwpx·pdf 두 가지만
+                    from backend.nabo_style.pdf_export import from_html as to_pdf
+                    try:
+                        data, ctype, name = to_pdf(page), "application/pdf", name + ".pdf"
+                    except Exception as exc:  # noqa: BLE001 — Chrome이 없거나 변환 실패
+                        return self._json({"error": str(exc)}, 500)
                 else:
                     data, ctype, name = page.encode("utf-8"), "text/html; charset=utf-8", ""
                 self.send_response(200)

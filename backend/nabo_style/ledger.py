@@ -70,6 +70,8 @@ def erce_rows() -> list[dict]:
                 publisher=r.get("agency", ""), document=r.get("source_ref", ""),
                 locator=f"ERCE {r['evidence_key']} (출처 의안 {r.get('source_bill_no')})",
                 published_at=published, published_at_confirmed=confirmed,
+                # 출처 의안을 다른 원장 행과 같은 칸에 둬야 '이 의안 자신의 값은 뺀다' 거르기가 걸린다
+                source_bill=str(r["source_bill_no"]) if r.get("source_bill_no") else None,
                 source_estimate=(f"{r.get('source_bill_no')} 비용추계서 {reply[1] or ''} (회답 {reply[0]})" if reply else ""),
                 url=r.get("source_url", ""), grade=_ERCE_GRADE.get(r.get("source_class"), r.get("source_class")),
                 update_cycle_years=None, supersedes=None,

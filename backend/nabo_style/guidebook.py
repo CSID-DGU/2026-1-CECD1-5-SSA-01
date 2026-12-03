@@ -74,20 +74,57 @@ def _cards() -> dict:
     return json.loads(CARDS.read_text(encoding="utf-8")) if CARDS.exists() else {}
 
 
+_SAME = re.compile(r"[\d\s·ㆍ.,()「」｢｣『』“”\-–―~%]")
+
+
+def companions(bill_no: str) -> set[str]:
+    """한 회답으로 함께 추계한 짝 의안(같은 날 회답, 본문이 거의 같은 추계서 — 예: '8개 보훈관계법 개정안'을 묶은 회답).
+    짝 의안의 정답지는 이 의안의 정답지와 같으므로 자기 자신처럼 뺀다. 이 의안의 회답이 없으면(새 의안) 빈 집합."""
+    if bill_no in _COMP:
+        return _COMP[bill_no]
+    from difflib import SequenceMatcher
+    from backend.nabo_style.committee_calc import _estimate_texts
+    texts, out = _estimate_texts(), set()
+    dates = _reply_dates()
+    mine, day = texts.get(bill_no), dates.get(bill_no)
+    if mine and day:
+        a = _SAME.sub("", mine)[:3000]
+        for other, d in dates.items():
+            if other != bill_no and d == day and texts.get(other):
+                b = _SAME.sub("", texts[other])[:3000]
+                if SequenceMatcher(None, a, b, autojunk=False).quick_ratio() > 0.9 and \
+                        SequenceMatcher(None, a, b, autojunk=False).ratio() > 0.85:
+                    out.add(other)
+    _COMP[bill_no] = out
+    return out
+
+
+_COMP: dict[str, set[str]] = {}
+
+
+def _reply_dates() -> dict[str, str]:
+    from pathlib import Path
+    p = Path(__file__).resolve().parents[1] / "generated" / "nabo_style" / "reply_dates.json"
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+
+
 class _Basis:
-    """규칙 근거를 이 의안 기준으로 거른다: 이 의안 자신·같은 의안명 의안은 빼고, 시점 통제 중이면 발의일 전 회답만."""
+    """규칙 근거를 이 의안 기준으로 거른다: 이 의안 자신·같은 의안명 의안·한 회답으로 묶인 짝 의안은 빼고,
+    시점 통제 중이면 발의일 전 회답만."""
 
     def __init__(self, cards: dict, cutoff: str, skip: str, skip_name: str):
         name = norm_name(skip_name)
         # 세법 개정안은 의안명이 거의 같다(조세특례제한법 일부개정법률안 수백 건) — 이름이 같아도 다른 조문이라 같은 계열이 아니다
         name = "" if OMNIBUS.fullmatch(name) else name
         self.names, self.cutoff, self.skip, self.skip_name = cards.get("case_names", {}), cutoff, skip, name
+        self.mates = companions(skip) if skip else set()
 
     def name(self, c: dict) -> str:
         return self.names.get(c["bill_no"], c["bill_no"])
 
     def own(self, c: dict) -> bool:
-        return c["bill_no"] == self.skip or bool(self.skip_name and self.name(c) == self.skip_name)
+        return (c["bill_no"] == self.skip or c["bill_no"] in self.mates
+                or bool(self.skip_name and self.name(c) == self.skip_name))
 
     def usable(self, cases: list[dict]) -> list[dict]:
         return [c for c in cases if not self.own(c) and (TIMELESS or c["reply"] < self.cutoff)]

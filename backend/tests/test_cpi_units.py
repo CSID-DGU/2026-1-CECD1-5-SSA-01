@@ -25,3 +25,11 @@ def test_percent_row_matches_fraction_multiplier():
     row = dict(id="r", name="유배우자율", unit="%", value=72.06)
     assert lump._in_row_mult(row, 0.7206)
     assert not lump._in_row_mult(row, 0.5)
+
+
+def test_percent_row_above_one_hundred_matches_multiplier():
+    """인건비 대비 기본경비 비중 102.8% 행은 비율 칸 1.028과 같은 값이다."""
+    from backend.nabo_style import lump
+    row = dict(id="r", name="위원회 인건비 대비 기본경비·사업비 비중", unit="%(기본경비)", value=102.8)
+    assert lump._in_row_mult(row, 1.028)
+    assert not lump._in_row_mult(row, 1.5)

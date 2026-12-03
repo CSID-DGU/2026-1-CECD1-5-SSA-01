@@ -162,7 +162,24 @@ class StudyAverageTest(unittest.TestCase):
         self.assertEqual(lump._check_studies(ans, {}, "2026-08-01"), [])
         lump.apply_studies(ans)
         self.assertAlmostEqual(ans["items"][0]["amount_won"], 234.75e6)
-        self.assertEqual(ans["items"][0]["amount_year"], 2027)
+        self.assertEqual(ans["items"][0]["amount_year"], 2025)  # 문서 인용 사례: 기준연도는 그 문서 공개 연도(2025-01-01)
+
+    def test_plan_average_keeps_the_latest_case_year_when_ledger_rows_are_dated(self):
+        from backend.nabo_style import lump
+        an = [dict(self._a(190e6), ledger_id="r1"), dict(self._a(137e6), ledger_id="r2")]
+        ans = dict(items=[self._item("계획 수립 용역", an)], not_estimated=[], side_costs=[])
+        lump.apply_studies(ans, {"r1": {"price_year": 2021}, "r2": {"reference_year": 2023}})  # 후보 행은 reference_year
+        self.assertEqual(ans["items"][0]["amount_year"], 2023)  # 물가는 2023년부터 계상 연도까지
+        ans["items"][0]["analogs"][1]["ledger_id"] = ""
+        ans["items"][0]["analogs"][1]["published_at"] = ""
+        lump.apply_studies(ans, {"r1": {"price_year": 2021}})
+        self.assertEqual(ans["items"][0]["amount_year"], 2027)  # 기준연도를 모르면 첫해 금액
+        ans["items"][0]["analogs"][1]["published_at"] = "2025-12-17"  # 문서에서 인용한 사례는 그 문서 공개 연도까지
+        lump.apply_studies(ans, {"r1": {"price_year": 2021}})
+        self.assertEqual(ans["items"][0]["amount_year"], 2025)
+        ans["items"][0]["analogs"][1]["spent_year"] = 2020  # 인용 문장의 사업연도가 있으면 그 해
+        lump.apply_studies(ans, {"r1": {"price_year": 2019}})
+        self.assertEqual(ans["items"][0]["amount_year"], 2020)
 
     def test_survey_two_cases_one_year(self):
         from backend.nabo_style import lump

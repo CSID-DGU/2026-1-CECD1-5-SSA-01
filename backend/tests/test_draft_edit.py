@@ -52,7 +52,7 @@ def test_value_edit_recomputes_and_text_edit_keeps_anchor(run, monkeypatch):
     assert saved["overrides"]["총액|0|곱|0"]["value"] == 5846
     assert saved["result"]["scenarios"]["기본"]["total_won"] > 0  # 다시 계산됨
     page = draft_edit.page(RUN)
-    assert "1대를 둔다고 가정함" in page and "AI 수정 1회 반영본" in page
+    assert "1대를 둔다고 가정함" in page and "반영본" not in page and "자동 생성" not in page  # 안내 문구는 문서에 안 넣음
     assert "1대를 둔다고 가정함" not in draft_edit.page(RUN, original=True)
     assert "1대를 둔다고 가정함".encode() in __import__("zipfile").ZipFile(
         __import__("io").BytesIO(hwpx.from_html(page))).read("Contents/section0.xml")

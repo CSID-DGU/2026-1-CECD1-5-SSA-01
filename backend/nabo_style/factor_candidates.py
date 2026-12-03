@@ -181,6 +181,18 @@ def candidates(operative: str) -> list[dict]:
     return [dict(c, kinds=sorted(c["kinds"])) for c in by_art.values()]
 
 
+def amended_articles(operative: str) -> list[str]:
+    """개정 지시문·조문이 손대는 본칙 조 번호(나온 순서). 후보 판별과 달리 재정 낱말을 따지지 않는다 —
+    현행 전문을 붙일 조를 고르는 데만 쓴다(부칙의 시행일·적용례·경과조치는 뺀다)."""
+    out = []
+    for art, title, _ in _units(operative):
+        flat = re.sub(r"[\sㆍ·]", "", title or "")
+        if not art.startswith("제") or re.search(r"시행일|적용례|경과조치|유효기간|다른법률의개정", flat):
+            continue
+        out.append(art)
+    return list(dict.fromkeys(out))
+
+
 def prompt_block(cands: list[dict]) -> str:
     if not cands:
         return "(코드가 찾은 후보 조문 없음)"

@@ -230,7 +230,12 @@ PREMISE = re.compile(r"민간위원|위촉위원|회의참석|참석수당|안�
 TAX_PREMISE = re.compile(r"감면\s?실적|감면액|조세지출|공제\s?실적|연평균\s?증[가감]률|평균\s?수준|유지(된|될|되는)|증가율을\s?적용|"
                          r"귀속|징수|중간예납|신고·?납부|부칙에 따라|환산|증가율에 따라|가정하여 추계")
 TAX_METHOD = re.compile(r"환산|가정|증가율에 따라|증감률에 따라|유지(된|될|되는)|징수|귀속")
-LAW_SUFFIX = re.compile(r"(일부|전부)?개정법률안$|법률안$|안$")
+# 총액형(현행 사업 확대·지원금·시설) 추계서의 전제 문장: 산식·기준 금액·대상 규모·가정(위원회 문장도 함께)
+LUMP_PREMISE = re.compile(PREMISE.pattern + r"|곱하여|×|1인당|단가|가정하|가정함|기준으로|추정됨|추정함|증가함|확대됨|유지(된|될|되는)"
+                          r"|^주\s?\d\.\s.*적용함"  # 결과표 각주(대상 인원 기준·증감률)
+                          r"|^현행\s?개정안")  # 현행·개정안 비교표(앞선 의안과 이 의안이 어디서 갈리는지)
+# '…법률 일부개정법률안'·'…법률안'(제정안)·'…법안' 모두 법률 이름으로 — 제정안에서 '법률'까지 떼면 같은 법률의 개정안과 짝이 안 된다
+LAW_SUFFIX = re.compile(r"(일부|전부)?개정법률안$|안$")
 
 
 def _law(name: str) -> str:
@@ -251,8 +256,42 @@ def _same_article(factors: list[dict], law: str) -> list[dict]:
     return out
 
 
-def _result_rows(text: str, factors: list[dict]) -> list[str]:
-    """앞선 세법 추계서의 결과표에서 이 의안과 같은 조의 연도별 세수효과 줄: '결과표(억원) 2025 2026 … | 항목(안 제70조제1항) -111 -102 …'."""
+@lru_cache(maxsize=8192)
+def _lead(bill_no: str) -> str:
+    """대표발의자 이름('신장식의원 등 10인' → '신장식'). 의안 폴더 metadata가 없으면 빈 문자열."""
+    from backend.erce_web.config import GENERATED_DIR
+    try:
+        p = json.loads((GENERATED_DIR.parent / "generated/assembly_22_pdfs/by_bill" / bill_no / "metadata.json")
+                       .read_text(encoding="utf-8")).get("proposer") or ""
+    except (OSError, ValueError):
+        p = ""
+    m = re.match(r"\s*([가-힣]{2,5})\s?의원", p)
+    return m.group(1) if m else ""
+
+
+def _same_proposer(factors: list[dict], bill_no: str) -> list[dict]:
+    """같은 대표발의자가 같은 내용을 여러 법률에 나눠 낸 묶음('5개 보훈관계법 개정안')의 앞선 추계서 — 본문에 이 의안
+    요인과 제목이 같은 조('안 제66조(수송 시설의 이용지원)')가 나오는 것. 법률 이름이 달라 같은 법률 짝으로는 안 잡힌다."""
+    me = _lead(bill_no)
+    want = [w for f in factors if (w := _bigrams(f.get("title") or ""))]
+    if not me or not want:
+        return []
+    out = []
+    for r in _estimate_rows():
+        b = r.get("bill_no")
+        if not b or b == bill_no or _lead(b) != me:
+            continue
+        heads = {h for h in re.findall(r"안\s?제\s?\d+\s?조(?:의\s?\d+)?\s?\(([^)]{2,30})\)", r.get("text") or "")}
+        if any(len(w & (g := _bigrams(h))) / len(w | g) >= 0.6 for h in heads for w in want):
+            out.append(dict(bill_no=b, bill_name=r.get("bill_name", ""), reply_date=r.get("reply_date"),
+                            title="", same_article=True, sibling=True))
+    return out
+
+
+def _result_rows(text: str, factors: list[dict], unit: str | None = "억원") -> list[str]:
+    """앞선 세법 추계서의 결과표에서 이 의안과 같은 조의 연도별 세수효과 줄: '결과표(억원) 2025 2026 … | 항목(안 제70조제1항) -111 -102 …'.
+
+    unit=None(총액형)이면 표 뒤 '(단위: 백만원)'에서 단위를 읽는다."""
     t = re.sub(r"\s+", " ", text)
     arts = {m.group(0) for f in factors for m in [re.search(r"제\d+조(의\d+)?", f.get("clause_id") or "")] if m}
     out, seen_rows = [], set()
@@ -262,7 +301,15 @@ def _result_rows(text: str, factors: list[dict]) -> list[str]:
             for head in re.finditer(r"((?:(?:20\d\d|['’]\d\d)년?\s){2,12})", t[max(0, m.start() - 500):m.start()]):
                 pass
             years = head.group(1).strip() if head else ""
-            row = f"결과표(억원) {years} | {m.group(1).strip()}(안 {re.sub(r' ', '', m.group(2))}) {m.group(3).strip()}"
+            label = m.group(1).strip()
+            # 연도 머리가 항목 이름에 붙어 잡히면('…추계됨 구분 2027 2028 … 합계 연평균 항목') 머리와 이름을 나눈다
+            if ym := list(re.finditer(r"((?:20\d\d\s){2,12})((?:합\s?계|누적|연평균|평균)\s)*", label + " ")):
+                years, label = (label + " ")[ym[-1].start():ym[-1].end()].strip(), (label + " ")[ym[-1].end():].strip() or label
+            u = unit
+            if u is None:
+                um = re.search(r"\(단위\s?:\s?([^)]{1,20})\)", t[m.end():m.end() + 400])
+                u = um.group(1).strip() if um else ""
+            row = f"결과표{f'({u})' if u else ''} {years} | {label}(안 {re.sub(r' ', '', m.group(2))}) {m.group(3).strip()}"
             key = (re.sub(r" ", "", m.group(2)), m.group(3).strip())  # 요약표·상세표에 같은 줄이 두 번 나온다
             if key not in seen_rows:
                 seen_rows.add(key)
@@ -312,26 +359,32 @@ def twin_premises(precedents: list[dict], factors: list[dict], bill_no: str, cut
     seen, out, texts = set(), [], _estimate_texts()
     # the triage step keeps only a few cases per clause; also scan the whole casebook for committees with the same title
     pool = list(precedents or []) + [c for c in _casebook() if c.get("decision") == "추계"]
-    if premise is TAX_PREMISE:  # 세법: 같은 법률의 같은 조를 추계한 앞선 추계서(제목이 바뀌거나 사례집에 없어도)를 먼저
-        pool = _same_article(factors, law) + pool
+    if premise is not PREMISE:  # 세법·총액형: 같은 법률의 같은 조를 추계한 앞선 추계서(제목이 바뀌거나 사례집에 없어도)도 후보
+        pool = _same_article(factors, law) + _same_proposer(factors, bill_no) + pool
     pool.sort(key=lambda c: c.get("reply_date") or "", reverse=True)  # most recent same-topic estimates first
     for c in pool:
         b = c.get("bill_no")
         if not b or b == bill_no or b in seen or (c.get("reply_date") or "9") >= cutoff:
             continue
-        if not PRECEDENTS and _law(c.get("bill_name", "")) != _law(law):
+        if not PRECEDENTS and not c.get("sibling") and _law(c.get("bill_name", "")) != _law(law):
             continue
         g = _bigrams(c.get("title") or "")
         if not c.get("same_article") and not any(w and len(w & g) / len(w | g) >= 0.6 for w in want):
             continue
-        sents = [x.strip() for x in re.split(r"[❑◦]|(?<=함)\s|(?<=음)\s|(?<=정)\s", texts.get(b, "")) if premise.search(x)]
+        sents = [x.strip() for x in re.split(r"[❑◦]|(?<=함)\s|(?<=음)\s|(?<=정)\s|\s(?=주\s?\d\.\s)", texts.get(b, "")) if premise.search(x.strip())]
         if premise is TAX_PREMISE:  # 여러 감면을 한 번에 다룬 세법 추계서면 이 조문(제목·조 번호) 이야기인 문장만, 산식 문장 먼저
             many = len(set(re.findall(r"안\s?제\d+조(?:의\d+)?", texts.get(b, "")))) >= 3
             sents = _result_rows(texts.get(b, ""), factors) + _about(sents, factors, strict=many)
-        if sents:
+        elif premise is LUMP_PREMISE:  # 같은 조 결과표 줄(연도별 금액)을 맨 앞에, 그다음 산식(×·=)과 숫자가 든 문장 — 대상 규모·단가 문장이 잘리지 않게
+            flat = re.sub(r"\s+", " ", texts.get(b, ""))
+            cut = lambda x: (i := flat.find(re.sub(r"\s+", " ", x)[:30])) >= 0 and flat[i:i + 220] or x
+            sents = [cut(x) if re.match(r"현행\s?개정안", x) else x for x in sents]  # 비교표는 '산정' 같은 낱말에서 잘리므로 원문에서 다시 뜬다
+            sents = _result_rows(texts.get(b, ""), factors, unit=None)[:2] + sorted(
+                sents, key=lambda x: (not re.search(r"×|=", x), not re.search(r"\d", x)))
+        if sents and not any(o["sentences"][:2] == [re.sub(r"\s+", " ", x)[:220] for x in sents[:2]] for o in out):  # 묶음 회답은 본문이 같다 — 한 번만
             seen.add(b)
             out.append(dict(bill_no=b, bill_name=c.get("bill_name", ""), reply_date=c.get("reply_date"),
-                            sentences=[re.sub(r"\s+", " ", x)[:220] for x in sents[:6 if premise is TAX_PREMISE else 4]]))
+                            sentences=[re.sub(r"\s+", " ", x)[:220] for x in sents[:4 if premise is PREMISE else 6]]))
         if len(out) >= k:
             break
     return out

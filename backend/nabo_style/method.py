@@ -7,6 +7,11 @@
 - 판정: 추계 / 추계(부처 자료) / 1호 / 3호 / 재정영향없음.
   '추계(부처 자료)'는 추계 대상이 분명하지만 핵심 값이 부처만 아는 자료인 경우 — 3호가 아니라 자료 요청으로 남는다
   (b41: 원격영상회의 구축비·분쟁조정위원회 사무국 증원을 3호·제외로 버려 회답 유형까지 틀림).
+- 자료 요청(ask): 부처가 가진 값을 받으면 계산되는 요인은 '추계(부처 자료)'(화면에는 추계 보류)로 두고 받을 자료와
+  그 값이 오면 쓸 산식을 적는다(블라인드 20건: 정답이 부처 자료·결산·예산안으로 추계한 4건을 3호·재정영향없음으로 닫음,
+  정답이 '부처도 해당자 수를 파악할 수 없어 3호'인 건은 그 값을 가정으로 채워 11.5조원을 냄).
+  3호는 자료가 와도 계산할 수 없는 경우(앞으로 정할 재량·정책 결정, 선언적 등)라 요청을 붙이지 않는다 — '3호인데 받으면
+  계산된다'는 서로 모순이다(2026-12-02, 그 전에는 3호에도 요청을 붙였다).
 - 갈리는 사안: 3호·1호로 둔 요인도 '추계한다면'의 기구·방법을 alt=true로 적으면 따로 계산해 참고 금액으로 보여 준다
   (합계에는 넣지 않음). 실무자가 두 판단을 금액과 함께 보고 고른다.
 """
@@ -30,7 +35,8 @@ def _obj(props: dict) -> dict:
 
 SCHEMA = _obj({"factors": {"type": "array", "items": _obj({
     "clause_id": S, "decision": {"type": "string", "enum": DECISIONS},
-    "reason_type": {"type": "string", "enum": REASONS}, "reason": S, "why": S,
+    "reason_type": {"type": "string", "enum": REASONS}, "reason": S, "why": S, "gist": S,
+    "ask": _obj({"ministry": S, "items": {"type": "array", "items": S}, "formula": S}),
     "bodies": {"type": "array", "items": _obj({
         "id": S, "name": S, "method": {"type": "string", "enum": METHODS},
         "payer": {"type": "string", "enum": PAYERS}, "includes": S, "alt": B, "why": S})},
@@ -47,9 +53,26 @@ PROMPT = """당신은 국회예산정책처 비용추계 담당자입니다. 1�
   reason_type은 재량규정·수요불확실 / 선언적·권고적 / 하위법령위임 / 유사사례·자료없음 중 하나.
 - 1호: 소액이 명백하나 정밀 추계가 어려운 경우(드묾, reason_type=소액). 재정영향없음: 기존 인력·예산으로 수행, 이미 시행 중 등.
 - 1차 판정을 바꾸면 why에 무엇 때문에 바꿨는지(사실 확인 표 번호 F1 등, 가이드북 절 이름) 적습니다. 그대로여도 why에 근거.
+- gist: 화면에 보여 줄 판정 이유의 핵심 한 줄. 쉬운 말로 25자 안팎, 조문 번호·의안번호·가이드북 이름 없이
+  (예: '지급 대상·금액이 법에 정해져 있음', '지자체마다 발행 방식이 달라 비용을 못 정함', '기존 인력으로 수행').
 - 가이드북 절이 사례로 조건을 나눠 두었으면 그 조건으로 판정합니다(다수결 아님). 사실 확인 표에서 준용할 사례·전신 기구·
   조례가 확인되면 '준용할 사례가 없어 3호'라고 하지 않습니다.
 - {agency_note}
+
+자료 요청(ask) — 지금은 부처에 묻기 전입니다. 받으면 계산되는 요인과 받아도 계산할 수 없는 요인을 가릅니다.
+- 부처가 지금 가진 값(현원·대상자 수·사업 실적·결산·예산·운영 개소 등 이미 있거나 행정자료로 만들 수 있는 값)만 받으면 산식이
+  풀리는 요인은 3호가 아니라 '추계(부처 자료)'(화면에는 추계 보류)로 두고 ask를 채웁니다:
+  ministry=소관 부처, items=받을 값(무엇의 몇 년 값인지 구체적으로), formula=그 값이 오면 쓸 산식 한 줄
+  (예: '조사 대상 기관 수 × 유사 조사의 기관당 단가', '해당 아동 수 × 월 지급액 × 12'). 추계(부처 자료)는 ask가 반드시 있어야 합니다.
+- 3호는 자료가 와도 계산할 수 없는 경우입니다 — 정부·지자체가 앞으로 정할 일이라 부처도 지금 값을 모름(재량 사업의 규모·지정 개수·
+  지원액, 세율을 실제로 얼마나 조정할지, 하위법령으로 정할 대상·단가), 법이 무엇을 할지조차 정하지 않음(선언적), 발생이 우연에 달림
+  (재난·사고). 3호에는 ask를 붙이지 않습니다('3호인데 자료를 받으면 계산된다'는 모순). '추계한다면 이런 산식'은 bodies의 alt로 적습니다.
+- 모르는 값을 '전원 해당'·'최대치' 같은 가정으로 채워 추계하지 않습니다. 부처에 있는 값이면 추계(부처 자료)로 요청합니다.
+- ask를 비우는 경우(ministry="", items=[], formula=""): 공개 자료로 값을 정할 수 있는 추계 요인, 3호, 재정영향없음, 1호.
+- 지자체마다 집행 방식·계약·규모가 달라 전국 단위로 가정할 근거가 없는 부수 집행비용(상품권 발행·운영 수수료, 운영대행,
+  지급 사무 보조인력, 지자체별 홍보·시스템 비용 등)도 3호로 둡니다. 국회예산정책처는 이런 비용을 부처에 묻지 않고
+  '지자체별 규모를 예측하기 어려워 추계에서 제외'로 적고 본 사업(지원금 원금 등)만 추계합니다. 법안이 수수료율·단가·지원율을
+  숫자로 정했거나 전국 공통 단가 근거가 있을 때만 예외입니다.
 
 기구·항목(bodies) — 추계·추계(부처 자료) 요인은 1개 이상
 - 한 기구(위원회, 그 실무·분과위원회, 사무국, 상임위원, 센터, 시스템, 계획·조사 용역 등)마다 한 줄, 방법은 하나:
@@ -115,6 +138,19 @@ def check(ans: dict, factors: list[dict]) -> list[str]:
                 out.append(f"{c}: {d} 사유가 구체적이지 않음")
         if len(f["why"].strip()) < 6:
             out.append(f"{c}: why(판정 근거)가 비어 있음")
+        ask = f.get("ask") or {}
+        items = [x for x in ask.get("items") or [] if x.strip()]
+        if d == "추계(부처 자료)" and not items:
+            out.append(f"{c}: 추계(부처 자료)인데 ask.items(받을 자료)가 비어 있음")
+        if items and d == "3호":
+            out.append(f"{c}: 3호에는 ask를 붙이지 않음 — 부처 자료를 받으면 계산되는 요인이면 '추계(부처 자료)'(추계 보류)로, "
+                       "자료가 와도 계산할 수 없으면(앞으로 정할 재량·정책 결정 등) 3호로 두고 ask를 비우세요")
+        elif items and d != "추계(부처 자료)":
+            out.append(f"{c}: ask는 추계(부처 자료) 요인에만 — {d}이면 비우세요")
+        if items and not (ask.get("ministry") or "").strip():
+            out.append(f"{c}: ask.ministry(소관 부처)가 비어 있음")
+        if items and len((ask.get("formula") or "").strip()) < 4:
+            out.append(f"{c}: ask.formula(자료가 오면 쓸 산식)가 비어 있음")
         effect = next((x["effect"] for x in factors if x["clause_id"] == c), "")
         for b in f["bodies"]:
             if b["method"] == TAX and effect != "수입감소":
@@ -144,6 +180,12 @@ def apply(t: dict, ans: dict) -> None:
             f["reason"] = m["reason"]
         f["method_why"] = m["why"]
         f["bodies"] = m["bodies"]
+        ask = m.get("ask") or {}
+        items = [x for x in ask.get("items") or [] if x.strip()]
+        # 받으면 계산되는 요인은 추계 보류(추계(부처 자료))이고 핵심 값이 끝내 안 오면 3호가 된다.
+        # 3호는 자료가 와도 계산할 수 없다는 판정이라 요청을 붙이지 않는다(2026-12-02)
+        f["ask"] = dict(ministry=ask.get("ministry", "").strip(), items=items, formula=ask.get("formula", "").strip(),
+                        if_none="3호") if items and d != "3호" else None
         if d == "재정영향없음":
             f["effect"] = "재정영향없음"
 
@@ -172,6 +214,8 @@ def run(gpt, t: dict, facts_text: str, guide: str, bill_no: str, cutoff: str, te
     from backend.nabo_style.guidebook import AGENCY_NOTE
     prompt = PROMPT.format(factors=factors_block(fiscal), facts=facts_text, guide=guide or "(없음)",
                            bill_no=bill_no, cutoff=cutoff, text=text, agency_note=AGENCY_NOTE)
+    from backend.nabo_style.current_law import amended_block
+    prompt += amended_block(t.get("current_law"))  # 대비표에 줄표로 줄어든 현행 정수·상한·기간을 방법 결정에서도 보게
     ans, info = gpt("method_design", prompt, SCHEMA, pdf=pdf)
     usage = [info.get("usage")]
     problems = check(ans, t["factors"])

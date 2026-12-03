@@ -325,10 +325,23 @@ def _flat(s: str) -> str:
     return re.sub(r"[\s“”\"'‘’…·ㆍ∙]", "", s or "")
 
 
+def _same_answer(c: dict, mine: str) -> bool:
+    """사례의 이유 원문이 이 의안 회답에 글자 그대로 있으면 같은 회답이다 — 같은 내용을 따로(나중에) 낸 의안의 회답은
+    짝 의안(같은 날 회답)으로 잡히지 않아도 정답 문장과 같다(2207030 돌봄크레딧: 2025-06 회답 2209727의 이유가 정답 원문)."""
+    q = _flat(re.sub(r"[\s.,()「」｢｣\-]", "", c.get("quote") or ""))
+    return bool(mine and len(q) >= 40 and q in mine)
+
+
 def pool(bill_no: str, cutoff: str, bill_name: str) -> list[dict]:
-    """이 의안이 근거로 쓸 수 있는 사례: 이 의안 자신은 빼고(SAME_LAW가 꺼져 있으면 같은 의안명 의안도), 시점 통제 중이면 발의일 전 회답만."""
+    """이 의안이 근거로 쓸 수 있는 사례: 이 의안 자신과 한 회답으로 묶인 짝 의안, 발의일 뒤 회답 중 이 의안 회답과 이유 원문이 같은 사례는 빼고
+    (SAME_LAW가 꺼져 있으면 같은 의안명 의안도), 시점 통제 중이면 발의일 전 회답만. 이 의안의 회답이 없으면(새 의안) 앞의 둘은 거를 것이 없다."""
     own = "" if SAME_LAW else guidebook.norm_name(bill_name)
-    return [c for c in _book()["cases"] if c["bill_no"] != bill_no and not (own and guidebook.norm_name(c["bill_name"]) == own)
+    mates = guidebook.companions(bill_no)
+    mine = _flat(re.sub(r"[\s.,()「」｢｣\-]", "", _reply(bill_no)))
+    # 발의일 전 회답은 같은 문장이어도 분석관이 볼 수 있던 선례다(같은 방법 문장을 되풀이해 씀) — 발의일 뒤 회답만 거른다
+    return [c for c in _book()["cases"] if c["bill_no"] != bill_no and c["bill_no"] not in mates
+            and not ((c["reply_date"] or "9999") >= cutoff and _same_answer(c, mine))
+            and not (own and guidebook.norm_name(c["bill_name"]) == own)
             and (guidebook.TIMELESS or (c["reply_date"] and c["reply_date"] < cutoff))]
 
 

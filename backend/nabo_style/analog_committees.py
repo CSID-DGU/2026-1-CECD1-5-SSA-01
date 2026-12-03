@@ -85,21 +85,44 @@ def _grams(s: str) -> set[str]:
     return {s[i:i + 2] for i in range(len(s) - 1)} - GENERIC
 
 
-def _quotes(operative: str, cutoff: str, k: int = 5) -> list[dict]:
-    """NABO-quoted compositions of committees whose names look like the bill's committees (published before cutoff)."""
+MINISTRY = re.compile(r"(기획재정부|교육부|과학기술정보통신부|외교부|통일부|법무부|국방부|행정안전부|국가보훈부|문화체육관광부|"
+                      r"농림축산식품부|산업통상자원부|산업통상부|보건복지부|기후에너지환경부|환경부|고용노동부|여성가족부|성평등가족부|"
+                      r"국토교통부|해양수산부|중소벤처기업부|인사혁신처|식품의약품안전처|국가보훈처|금융위원회|공정거래위원회|"
+                      r"국민권익위원회|개인정보보호위원회|원자력안전위원회|방송통신위원회|경찰청|소방청|산림청|특허청|질병관리청|해양경찰청)")
+
+
+def _ministry(text: str) -> str:
+    """가장 많이 나온 중앙행정기관 이름(없으면 빈 문자열) — 후보를 넓히는 데만 쓴다(판단은 AI가 한다)."""
+    names = MINISTRY.findall(re.sub(r"\s+", "", text or ""))
+    return max(set(names), key=names.count) if names else ""
+
+
+def _bill_ministry(bill_no: str) -> str:
+    from backend.nabo_style.committee_calc import _estimate_texts
+    return _ministry(_estimate_texts().get(bill_no, ""))
+
+
+def _quotes(operative: str, cutoff: str, k: int = 5, same: int = 2) -> list[dict]:
+    """NABO-quoted compositions of committees whose names look like the bill's committees (published before cutoff).
+    이름이 닮지 않아도 같은 부처 위원회를 빌린 인용은 same건까지 더한다 — 국회예산정책처는 같은 부처의 기존 심의위원회를
+    기능이 똑같지 않아도 빌린다(고용노동부 과징금부과심의위원회 → 같은 부처 임금체불정보심의위원회 민간 7명)."""
     path = DIR / "analog_quotes.json"
     if not path.exists():
         return []
     names = set(re.findall(r"([가-힣]{2,20}위원회)", re.sub(r"\s+", "", operative)))
     want = set().union(*(_grams(n) for n in names)) if names else set()
-    scored = []
+    mine = _ministry(operative)
+    scored, near = [], []
     for q in json.loads(path.read_text(encoding="utf-8")):
         if q.get("reply_date", "9") >= cutoff:
             continue
         score = len(want & (_grams(q["analog"]) | _grams(q["composition"])))
         if score >= 3:
             scored.append((score, q))
-    return [q for _, q in sorted(scored, key=lambda x: -x[0])[:k]]
+        elif mine and _bill_ministry(q["bill_no"]) == mine:
+            near.append(dict(q, same_ministry=mine))
+    near = sorted(near, key=lambda q: q["reply_date"], reverse=True)[:same]
+    return [q for _, q in sorted(scored, key=lambda x: -x[0])[:k]] + near
 
 
 def find(operative: str, cutoff: str, k: int = 4) -> list[dict]:
@@ -125,5 +148,6 @@ def prompt_block(operative: str, cutoff: str) -> str:
             if r["private_est"] is not None else ""
         lines.append(f"- [법령] {r['committee']} {r['body']}: {cap_s}{est}{priv} — 출처 {r['source']}")
     for q in _quotes(operative, cutoff):
-        lines.append(f"- [국회예산정책처 인용] {q['analog']}: {q['composition']} — 출처 {q['bill_no']}({q['reply_date']}) “{q['quote'][:90]}”")
+        tag = f"국회예산정책처 인용·같은 부처({q['same_ministry']})" if q.get("same_ministry") else "국회예산정책처 인용"
+        lines.append(f"- [{tag}] {q['analog']}: {q['composition']} — 출처 {q['bill_no']}({q['reply_date']}) “{q['quote'][:90]}”")
     return "\n".join(lines) or "(비슷한 기존 위원회 자료 없음)"

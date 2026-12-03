@@ -53,6 +53,9 @@ def apply_ops(blocks: list, ops: list[dict]) -> tuple[list[list], list[dict]]:
         loose = [] if exact or o["op"] == "replace" else [
             k for k, b in enumerate(out) if b[0] in TEXT_KINDS and _shape(b[1]) == _shape(o["anchor"])]
         cands = exact or loose
+        qs = [k for k, b in enumerate(out) if b[0] == "q"]
+        if not cands and o["op"] != "replace" and o.get("q_nth") is not None and o["q_nth"] < len(qs):
+            cands = [qs[o["q_nth"]]]  # 같은 순번의 ❑ 문단(글은 다시 계산돼 바뀌었어도 자리는 같다)
         i = min(cands, key=lambda k: abs(k - o.get("at", k))) if cands else None
         if i is None:
             missed.append(o)
@@ -109,8 +112,8 @@ def blocks_html(blocks: list, title: str, banner: str = "") -> str:
             parts.append(f"<p{_cls(cls)}>"
                          + "<br>".join(E(x) for x in b[1].split("\n")) + "</p>")
         i += 1
-    bar = ('<div class="bar"><a href="?format=hwpx">한글로 받기(.hwpx)</a><a href="?format=doc">Word로 받기(.doc)</a>'
-           '<a href="?original=1">AI 수정 전 초안</a><button onclick="window.print()">PDF로 저장 / 인쇄</button></div>')
+    bar = ('<div class="bar"><a href="?format=hwpx">HWPX로 받기</a><a href="?format=pdf">PDF로 받기</a>'
+           '<a href="?original=1">AI 수정 전 초안</a></div>')
     note = f"<p class='draft'>{E(banner)}</p>" if banner else ""
     return (f"<!doctype html><html lang='ko'><head><meta charset='utf-8'><title>{E(title)}</title>"
             f"<style>\n{STYLE}</style></head><body>\n{bar}\n{note}\n" + "\n".join(parts) + "\n</body></html>")
@@ -191,11 +194,9 @@ def page(run_id: str, *, original: bool = False) -> str:
     blocks, missed, case, saved = current(run_id)
     if not saved.get("draft_ops"):
         return web.report_page(run_id)[0]
-    n = len(saved.get("draft_edits") or [])
-    banner = (f"AI 수정 {n}회 반영본입니다. 고친 문장은 담당자 확인이 필요합니다."
-              + (f" 다시 계산하면서 기준 문단이 바뀌어 적용하지 못한 편집 {len(missed)}건이 있습니다." if missed else ""))
+    # 안내 문구는 문서에 넣지 않는다(HWPX·PDF로 그대로 나가므로). 적용 못 한 편집은 고칠 때 경고로 알림.
     title = f"{case['bill']['title']} 비용추계서(초안)"
-    return blocks_html(blocks, title, banner)
+    return blocks_html(blocks, title)
 
 
 def edit(run_id: str, instruction: str) -> dict:
@@ -232,7 +233,10 @@ def edit(run_id: str, instruction: str) -> dict:
         new = sorted(_numbers(text) - known - _numbers(anchor))
         if new:
             warnings.append(f"{t}: 계산·초안·지시에 없는 숫자 {', '.join(new)} — 확인 필요")
-        text_ops.append(dict(op=o["op"], anchor=anchor, at=int(m.group(1)), text=text, kind=o.get("kind") or "d"))
+        at = int(m.group(1))
+        # ❑ 문단은 몇 번째인지도 적어 둔다: 금액이 없던 초안에 값을 넣으면 첫 ❑ 문단이 통째로 바뀌어 글로는 못 찾는다
+        nth = sum(1 for b in blocks[:at] if b[0] == "q") if blocks[at][0] == "q" else None
+        text_ops.append(dict(op=o["op"], anchor=anchor, at=at, text=text, kind=o.get("kind") or "d", q_nth=nth))
         applied.append({"replace": "문장 수정", "insert_after": "문단 추가", "delete": "문단 삭제"}[o["op"]]
                        + f": {(text or anchor)[:60]}")
     if not text_ops and not inputs:

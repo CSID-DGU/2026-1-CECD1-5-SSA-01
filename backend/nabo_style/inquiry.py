@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 
 S, B = {"type": "string"}, {"type": "boolean"}
-KINDS = ["선례", "원장", "웹", "의안 본문", "부처 자료 필요", "확인 불가"]
+KINDS = ["선례", "원장", "현행법", "웹", "의안 본문", "부처 자료 필요", "확인 불가"]
 BLOCKED = ("nabo.go.kr",)  # 이 의안에 대한 국회예산정책처 회답은 근거가 아니다(과거 회답은 선례 검색으로 들어온다)
 
 
@@ -80,10 +80,11 @@ ANSWER_PROMPT = """당신은 국회예산정책처 비용추계 담당자입니�
 찾는 순서와 표기(kind):
 - 선례: 아래 '과거 추계서 구절'(발의일 이전 공개분)에 답이 있으면 ref에 그 구절 번호(P1 등), quote에 답이 적힌 부분을 글자 그대로.
 - 원장: 아래 '기준정보 원장' 행에 답이 있으면 ref에 그 행 id, quote에 행 내용 중 답이 되는 부분 그대로.
-- 웹: 위 둘에 없으면 공식 출처(정부·공공기관·국가법령정보센터·자치법규정보시스템·정책연구관리시스템 등)에서 찾습니다.
+- 현행법: 아래 '현행 … 중 이 의안이 고치는 조' 전문에 답이 있으면(현행 정수·인원 상한·기간 등) ref에 조 번호, quote에 그 구절 그대로.
+- 웹: 위 셋에 없으면 공식 출처(정부·공공기관·국가법령정보센터·자치법규정보시스템·정책연구관리시스템 등)에서 찾습니다.
   url, published_at(YYYY-MM-DD, 발의일 {cutoff} 이전), quote(답이 적힌 문장 그대로). 언론 기사·블로그는 쓰지 않습니다.
   이 의안에 대한 국회예산정책처 비용추계서·미첨부 사유서는 보지도 쓰지도 않습니다.
-- 의안 본문: 결국 본문에 답이 있으면 quote에 본문 문장.
+- 의안 본문: 결국 의안 문서(제안이유·조문·신구조문대비표)에 답이 있으면 quote에 그 문장 그대로. 제안이유의 수치는 발의자가 밝힌 값이라고 answer에 적습니다.
 - 부처 자료 필요: 부처 내부 자료(현원, 운영계획, 내부 단가)라 공개 자료로 확인할 수 없음. answer에 무엇이 필요한지.
 - 확인 불가: 찾아봤지만 없음. answer에 찾아본 곳.
 found는 답을 찾았으면 true. 질문마다 한 줄 이상(q = 질문 번호).
@@ -186,7 +187,7 @@ def _flat(s: str) -> str:
     return re.sub(r"\s+", "", s or "")
 
 
-def _fact_problems(f: dict, passages: dict, rows: dict, cutoff: str, operative: str) -> list[str]:
+def _fact_problems(f: dict, passages: dict, rows: dict, cutoff: str, operative: str, law_text: str = "") -> list[str]:
     """답 한 줄의 출처 검증 — 같은 질문의 다른 줄과 따로 본다."""
     from backend.nabo_style.ai_pipeline import _official_url
     if not f["found"]:
@@ -210,6 +211,9 @@ def _fact_problems(f: dict, passages: dict, rows: dict, cutoff: str, operative: 
     elif f["kind"] == "의안 본문":
         if len(q) < 6 or q not in _flat(operative):
             out.append("quote가 의안 원문에 없음")
+    elif f["kind"] == "현행법":
+        if len(q) < 6 or q not in _flat(law_text):
+            out.append("quote가 아래 현행 조문 전문에 글자 그대로 없음")
     elif f["kind"] == "웹":
         url = f["url"].strip()
         if not url or not _official_url(url) or any(b in url for b in BLOCKED):
@@ -221,7 +225,8 @@ def _fact_problems(f: dict, passages: dict, rows: dict, cutoff: str, operative: 
     return out
 
 
-def check(ans: dict, questions: list[dict], passages: dict, rows: dict, cutoff: str, operative: str) -> list[str]:
+def check(ans: dict, questions: list[dict], passages: dict, rows: dict, cutoff: str, operative: str,
+          law_text: str = "") -> list[str]:
     """인용은 그 출처에 글자 그대로 있어야 하고, 웹은 공식 출처·발의일 이전이어야 한다."""
     out = []
     answered = {f["q"] for f in ans["facts"]}
@@ -235,11 +240,11 @@ def check(ans: dict, questions: list[dict], passages: dict, rows: dict, cutoff: 
             continue
         seen[f["q"]] = seen.get(f["q"], 0) + 1
         tag = f"질문 {f['q']}의 {seen[f['q']]}번째 답(“{f['answer'][:30]}”)"
-        out += [f"{tag}: {p}" for p in _fact_problems(f, passages, rows, cutoff, operative)]
+        out += [f"{tag}: {p}" for p in _fact_problems(f, passages, rows, cutoff, operative, law_text)]
     return out
 
 
-def table(questions: list[dict], ans: dict, passages: dict, rows: dict) -> list[dict]:
+def table(questions: list[dict], ans: dict, passages: dict, rows: dict, law: dict | None = None) -> list[dict]:
     """다음 단계와 화면에 넘길 근거표: 질문 + 답 + 출처(의안번호·원장 id·url)."""
     out = []
     for f in sorted(ans["facts"], key=lambda f: f["q"]):
@@ -253,6 +258,8 @@ def table(questions: list[dict], ans: dict, passages: dict, rows: dict) -> list[
             src = f"원장 {r['id']} — {r.get('publisher', '')} {r.get('document', '')}"
         elif f["kind"] == "웹":
             src = f"{f['url']} (공개 {f['published_at']})"
+        elif f["kind"] == "현행법" and law:
+            src = f"현행 「{law['law']}」 {f['ref']} (시행 {law['effective']} 버전)"
         out.append(dict(id=f"F{len(out) + 1}", factor=q["factor"], question=q["question"], rule=q["rule"],
                         found=f["found"], kind=f["kind"], answer=f["answer"], quote=f["quote"], source=src,
                         ref=f["ref"], url=f["url"], published_at=f["published_at"]))
@@ -268,7 +275,8 @@ def table_block(facts: list[dict]) -> str:
 
 
 def run(gpt, factors: list[dict], guide: str, bill_no: str, cutoff: str, text: str, operative: str,
-        pdf: bytes | None = None, asked: list[dict] | None = None) -> tuple[list[dict], list[str], list[dict]]:
+        pdf: bytes | None = None, asked: list[dict] | None = None,
+        law: dict | None = None) -> tuple[list[dict], list[str], list[dict]]:
     """질문 → 검색 → 답. 돌려주는 것: 근거표, 남은 검증 실패, AI 사용량.
     asked: 1차 판정이 이미 적은 질문(빈 목록이면 AI 호출 없이 끝난다). None이면 여기서 질문을 뽑는다."""
     usage = []
@@ -282,18 +290,20 @@ def run(gpt, factors: list[dict], guide: str, bill_no: str, cutoff: str, text: s
         return [], [], usage
     passages, rows = search(questions, cutoff, bill_no)
     shown = "\n".join(f"{i + 1}. [{q['factor']}] {q['question']} (조건: {q['rule']})" for i, q in enumerate(questions))
+    from backend.nabo_style.current_law import amended_block, amended_text
     prompt = ANSWER_PROMPT.format(questions=shown, passages=passages_block(passages), rows=rows_block(rows),
-                                  bill_no=bill_no, cutoff=cutoff)
+                                  bill_no=bill_no, cutoff=cutoff) + amended_block(law)
+    law_text = amended_text(law)
     ans, info = gpt("inquiry_answer", prompt, ANSWER_SCHEMA, web=True)
-    problems = check(ans, questions, passages, rows, cutoff, operative)
+    problems = check(ans, questions, passages, rows, cutoff, operative, law_text)
     if problems:
         ans, info = gpt("inquiry_answer", prompt + "\n\n=== 이전 답의 검증 실패(고쳐서 다시 작성) ===\n" + "\n".join(problems),
                         ANSWER_SCHEMA, web=True)
-        problems = check(ans, questions, passages, rows, cutoff, operative)
+        problems = check(ans, questions, passages, rows, cutoff, operative, law_text)
         # 끝내 검증을 못 넘은 답 줄만 '확인 불가'로 낮춰 남긴다(근거 없는 사실이 판단에 들어가지 않게).
         # 같은 질문의 다른 줄은 따로 검증되므로 멀쩡한 줄까지 버리지 않는다.
         for f in ans["facts"]:
-            if 1 <= f["q"] <= len(questions) and _fact_problems(f, passages, rows, cutoff, operative):
+            if 1 <= f["q"] <= len(questions) and _fact_problems(f, passages, rows, cutoff, operative, law_text):
                 f.update(found=False, kind="확인 불가", answer=f"출처 검증 실패: {f['answer'][:120]}")
     usage.append(info.get("usage"))
-    return table(questions, ans, passages, rows), problems, usage
+    return table(questions, ans, passages, rows, law), problems, usage

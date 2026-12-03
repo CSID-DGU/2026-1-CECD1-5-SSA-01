@@ -76,5 +76,15 @@ class PrecedentPickTest(unittest.TestCase):
         self.assertEqual(precedent_pick.run(lambda *a, **k: self.fail("불렀음"), st, lambda *a: None), [])
 
 
+class SummaryFallbackTest(unittest.TestCase):
+    def test_case_without_casebook_rows_falls_back_to_the_reply_summary(self):
+        text = "Ⅰ. 비용추계 결과 ❑개정안에 따라 ○○법원을 신설하는 경우 추가재정소요는 5년간 100억원 2. 비용추계의 총괄적 전제 ❑청사를 신축"
+        with mock.patch.object(precedent_pick, "_casebook", return_value={}), \
+                mock.patch("backend.nabo_style.committee_calc._estimate_texts", return_value={"9999999": text}):
+            out = precedent_pick._text("9999999", {"title": "", "content": ""})
+        self.assertIn("비용추계 결과 ❑개정안에 따라 ○○법원을 신설", out)
+        self.assertIn("총괄적 전제 ❑청사를 신축", out)
+
+
 if __name__ == "__main__":
     unittest.main()

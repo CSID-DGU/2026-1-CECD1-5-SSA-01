@@ -25,6 +25,7 @@ S, B = {"type": "string"}, {"type": "boolean"}
 SCHEMA = _obj({"factors": {"type": "array", "items": _obj({
     "clause_id": S,
     "picks": {"type": "array", "items": _obj({"pid": S, "row": S, "same": S, "diff": S, "quote": S, "agrees": B})},
+    "closest": S,
     "why": S})}})
 
 PROMPT = """당신은 국회예산정책처 비용추계 분석관을 돕습니다. 아래는 새 의안의 재정수반요인 판단과, 그 판단이 따른 가이드 규칙의
@@ -37,6 +38,8 @@ PROMPT = """당신은 국회예산정책처 비용추계 분석관을 돕습니�
 - 고른 사례마다: pid(P번호), row(그 사례의 조문 번호), same(이 의안과 같은 점), diff(다른 점, 없으면 빈 문자열),
   quote(그 사례의 처리·이유가 적힌 문장을 후보 글에서 글자 그대로 복사), agrees(그 사례의 처리가 이 의안 판단과 같으면 true).
 - 같은 상황인데 처리가 이 의안 판단과 다르면(agrees=false) 그것도 골라 보여 주세요 — 분석관이 다시 봐야 할 곳입니다.
+- closest: 고른 사례 가운데 위 '비슷한 상황'(조문 형태·설치 단위·기존 사업·조직 유무)이 이 의안과 가장 가까운 사례 하나의 pid.
+  판단과 같은 쪽이라서 고르지 말고, 상황만 보고 고릅니다(분야·기능이 같다는 것만으로는 가깝다고 보지 않음). picks가 비면 빈 문자열.
 - 비슷한 사례가 없으면 picks를 비우고 why에 이유를 적습니다. 억지로 고르지 않습니다. why에는 고른 이유도 짧게 적습니다.
 - factors에는 아래 판단마다 한 줄씩, clause_id를 그대로 적습니다.
 
@@ -86,10 +89,26 @@ def _text(bill_no: str, factor: dict) -> str:
     if cc and factor.get("cost_type") == "위원회·협의체" and cc["rows"]:
         return "\n".join(r["text"] for r in cc["rows"][:3])[:TEXT_CHARS]
     rows = _casebook().get(bill_no, [])
+    if not rows:
+        return _summary(bill_no)
     key = _bigrams(f"{factor.get('title', '')} {factor.get('content', '')}")
     rows = sorted(rows, key=lambda r: -len(key & _bigrams(f"{r.get('title', '')} {r.get('content', '')}")))[:2]
     return "\n".join(f"{r.get('clause', '')} {r.get('title', '')} | 판정 {r.get('decision', '')} | 내용: {(r.get('content') or '')[:200]}"
                      f"\n이유: {(r.get('reason') or '')[:400]}" for r in rows)[:TEXT_CHARS]
+
+
+def _summary(bill_no: str) -> str:
+    """사례집에 조문 행이 없는 회답(규칙 근거 2,790건 중 164건 — 조문별 추계 여부 표가 없는 옛 추계서 등)은 회답 본문의
+    '비용추계 결과'와 '총괄적 전제' 첫머리로 대신한다. 비우면 AI가 고를 글이 없어 같은 종류 선례가 통째로 빠진다
+    (법원 신설: 후보 8건이 모두 빈 글)."""
+    from backend.nabo_style.committee_calc import _estimate_texts
+    t = " ".join((_estimate_texts().get(bill_no) or "").split())
+    parts = []
+    for head, n in (("비용추계 결과", 300), ("총괄적 전제", TEXT_CHARS - 300)):
+        i = t.find(head)
+        if i >= 0:
+            parts.append(t[i:i + n])
+    return "\n".join(parts)[:TEXT_CHARS]
 
 
 def candidates(sections: list[str], bill_no: str, cutoff: str, bill_name: str) -> list[dict]:
@@ -170,6 +189,10 @@ def check(ans: dict, pool: dict[str, dict], ids: list[str]) -> list[str]:
             out.append(f"[{f['clause_id']}]는 위 판단 목록에 없음")
         if len(f["picks"]) > 2:
             out.append(f"[{f['clause_id']}] 사례는 1~2건만")
+        if f.get("closest") and f["closest"] not in {p["pid"] for p in f["picks"]}:
+            out.append(f"[{f['clause_id']}] closest {f['closest']}는 고른 사례(picks) 가운데 하나여야 함")
+        if f["picks"] and not f.get("closest"):
+            out.append(f"[{f['clause_id']}] 고른 사례가 있으면 closest에 가장 가까운 사례 하나의 pid")
         for p in f["picks"]:
             if p["pid"] not in pool:
                 out.append(f"[{f['clause_id']}] {p['pid']}는 후보 번호가 아님")
@@ -189,9 +212,37 @@ def attach(ans: dict, pool: dict[str, dict]) -> list[dict]:
             if c and len(_flat(p["quote"])) >= 8 and _flat(p["quote"]) in _flat(c["text"]):
                 picks.append(dict(bill_no=c["bill_no"], bill_name=names.get(c["bill_no"], ""), reply_date=c["reply_date"],
                                   rule=c["rule"], row=p["row"], same=p["same"], diff=p["diff"], quote=p["quote"],
-                                  agrees=p["agrees"], text=c["text"]))
+                                  agrees=p["agrees"], closest=p["pid"] == f.get("closest"), text=c["text"]))
         out.append(dict(clause_id=f["clause_id"], picks=picks, why=f["why"]))
     return out
+
+
+def _side(decision: str) -> str:
+    return (decision or "").split("(")[0].strip()  # '추계(부처 자료)' → '추계'
+
+
+def conflicts(basis: list[dict] | None, first: list[dict], final: list[dict]) -> list[dict]:
+    """상황이 가장 가까운 선례(closest)와 최종 판정이 다른 요인. 방법 결정이 1차 판정을 뒤집었는데 가장 가까운 선례가 뒤집은 쪽과
+    다르면 flipped — 형태가 다른 선례 하나로 판정을 바꾼 경우다(2200990: 별도 위원회 신설 선례로 사무처 내부 기구를 추계)."""
+    one = {f["clause_id"]: _side(f.get("decision", "")) for f in first}
+    now = {f["clause_id"]: _side(f.get("decision", "")) for f in final}
+    out = []
+    for f in basis or []:
+        c = next((p for p in f["picks"] if p.get("closest")), None)
+        if c and not c["agrees"]:
+            cid = f["clause_id"]
+            out.append(dict(clause_id=cid, bill_no=c["bill_no"], reply_date=c["reply_date"], quote=c["quote"],
+                            flipped=bool(one.get(cid) and now.get(cid) and one[cid] != now[cid])))
+    return out
+
+
+def conflict_warning(found: list[dict]) -> str:
+    """분석관 화면 문구(없으면 빈 문자열)."""
+    if not found:
+        return ""
+    parts = [f["clause_id"] + (" — 1차 판정을 뒤집었는데 가장 비슷한 선례는 뒤집기 전과 같은 쪽" if f["flipped"] else "") for f in found]
+    return (f"상황이 가장 비슷한 선례와 판정이 다른 요인 {len(found)}개: {'; '.join(parts)}. "
+            "이 요인의 판정과 금액은 근거가 약하니 선례와 대조해 확인해 주세요.")
 
 
 def run(gpt, state: dict, log, skip: set[str] | None = None) -> list[dict]:

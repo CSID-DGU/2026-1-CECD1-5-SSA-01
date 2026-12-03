@@ -68,8 +68,10 @@ def _series(r: dict) -> str:
 
 
 def search(query: str, cutoff: str, *, limit: int = 20, exclude_bill: str | None = None,
-           latest_only: bool = False) -> tuple[list[dict], dict]:
-    """latest_only면 계열마다 발의일(cutoff) 전에 공개된 가장 최신 행 하나만(지난 연도 행이 자리를 차지하지 않게)."""
+           latest_only: bool = False, general_first: bool = False) -> tuple[list[dict], dict]:
+    """latest_only면 계열마다 발의일(cutoff) 전에 공개된 가장 최신 행 하나만(지난 연도 행이 자리를 차지하지 않게).
+    general_first면 점수가 같은 행끼리는 검색어가 이름을 더 많이 덮는 행(= 더 일반적인 행)을 앞에 둔다
+    ('주민등록인구'에 지역·연령별 행 수백 개보다 전국 전체 행이 먼저 오게). 화면 검색 후보 모으기에만 쓴다."""
     core, extra = expand(query)
     if not core and not extra:
         return [], dict(core=[], extra=[])
@@ -92,16 +94,17 @@ def search(query: str, cutoff: str, *, limit: int = 20, exclude_bill: str | None
             unit = r.get("unit") or ""
             if people:
                 score += 2 if any(u in unit for u in PEOPLE_UNITS) else -3 if any(u in unit for u in MONEY_UNITS) else 0
-            scored.append((score + (1.5 if official else 0) + (3 if curated else 0), r["published_at"], r))
-    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            cover = len(qgrams & grams) / max(1, len(grams)) if general_first else 0
+            scored.append((score + (1.5 if official else 0) + (3 if curated else 0), cover, r["published_at"], r))
+    scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
     newest = {}
     if latest_only:
-        for _s, _p, r in scored:
+        for _s, _c, _p, r in scored:
             k = _series(r)
             if k not in newest or (r["published_at"], r["id"]) > (newest[k]["published_at"], newest[k]["id"]):
                 newest[k] = r
     seen, rows = set(), []
-    for _s, _p, r in scored:
+    for _s, _c, _p, r in scored:
         r = newest.get(_series(r), r)
         key = (clean_name(r["name"]), str(r["value"])[:60])
         if key in seen:
@@ -114,21 +117,49 @@ def search(query: str, cutoff: str, *, limit: int = 20, exclude_bill: str | None
 
 
 def ask_ai(question: str, cutoff: str, *, limit: int = 20) -> tuple[list[dict], dict]:
+    """검색은 늘 AI가 먼저 질문의 맥락을 읽고 원장 용어로 바꿔서 한다(글자 그대로 찾으면 '죄수'·'어르신'처럼 원장에 없는 말에서 막힌다).
+    원장에 실제로 있는 비슷한 행 이름을 같이 보여 줘, 있으면 그 이름을 그대로 검색어로 고르게 한다."""
     from backend.nabo_style.ai_pipeline import gpt
     schema = {"type": "object", "additionalProperties": False, "required": ["keywords", "why"],
               "properties": {"keywords": {"type": "array", "items": {"type": "string"}}, "why": {"type": "string"}}}
+    names = list(dict.fromkeys(clean_name(r["name"]) for r in search(question, cutoff, limit=40)[0]))[:40]
     prompt = ("아래 질문에 답할 통계를 비용추계용 기준정보 원장에서 찾으려 합니다. 원장 행 이름은 "
               "'주민등록인구(내국인)', '65세 이상 인구', '장기체류 외국인', '최저임금 시급', '기준 중위소득(월)', "
-              "'교정시설 1일 평균 수용인원', '국고보조율'처럼 공식 통계 용어입니다. 질문을 이런 공식 용어 검색어 2~5개로 "
-              "바꾸세요(각 2~10자). 숫자는 만들지 마세요. why에는 어떻게 해석했는지 한 문장.\n질문: " + question)
-    plan, _info = gpt("ledger_query", prompt, schema)
-    merged, seen = [], set()
+              "'교정시설 1일 평균 수용인원', '국고보조율'처럼 공식 통계 용어입니다.\n"
+              "질문이 무엇을 세거나 재려는지(대상·단위·시점) 맥락을 먼저 읽고, 그 뜻에 가장 맞는 공식 용어 검색어 2~5개로 "
+              "바꾸세요(각 2~10자, 가장 맞는 것부터). 평소 말·줄임말은 공식 용어로 바꾸고(예: 어르신 → 65세 이상 인구, "
+              "죄수 → 수용인원), 뜻이 둘로 갈리면 둘 다 넣습니다. 숫자는 만들지 마세요. why에는 어떻게 해석했는지 한 문장.\n"
+              + (f"원장에 실제로 있는 비슷한 행 이름(맞는 게 있으면 그 이름을 그대로 검색어로): {' / '.join(names)}\n" if names else "")
+              + "질문: " + question)
+    plan, _info = gpt("ledger_query", prompt, schema, effort="low")
+    pool, seen = [], set()
     for k in plan["keywords"]:
-        for r in search(k, cutoff, limit=8)[0]:
+        for r in search(k, cutoff, limit=12, latest_only=True, general_first=True)[0]:
             if r["id"] not in seen:
                 seen.add(r["id"])
-                merged.append(r)
-    return merged[:limit], dict(core=plan["keywords"], extra=[], why=plan["why"])
+                pool.append(r)
+    order, why = _rank(question, pool[:48]) if pool else ([], "")
+    by_id = {r["id"]: r for r in pool}
+    picked = [by_id[i] for i in dict.fromkeys(order) if i in by_id]
+    return picked[:limit], dict(core=plan["keywords"], extra=[], why=why or plan["why"])
+
+
+def _rank(question: str, rows: list[dict]) -> tuple[list[str], str]:
+    """후보 순서는 AI가 질문의 맥락으로 정한다(검색 점수 순서는 지역·연령별 행이 전국 행을 밀어낼 수 있어서)."""
+    from backend.nabo_style.ai_pipeline import gpt
+    schema = {"type": "object", "additionalProperties": False, "required": ["order", "why"],
+              "properties": {"order": {"type": "array", "items": {"type": "string"}}, "why": {"type": "string"}}}
+    lines = "\n".join(f"- {r['id']} | {clean_name(r['name'])} | {str(r['value'])[:40]} {r.get('unit') or ''} | "
+                      f"기준 {r.get('as_of') or '-'}" for r in rows)
+    prompt = ("비용추계용 기준정보 원장에서 아래 질문에 답할 행을 고릅니다. 후보 행 중 질문에 쓸 수 있는 행의 id를 "
+              "질문에 가장 직접 답하는 것부터 순서대로 고르세요(최대 15개, 관계없는 행은 뺍니다).\n"
+              "- 질문이 범위(지역·연령·대상)를 좁히지 않았으면 가장 넓은 범위(전국·전체)를 센 행이 먼저, "
+              "일부만 센 행(시도별·연령대별 등)은 그 뒤입니다.\n"
+              "- 질문이 범위를 정했으면 그 범위와 정확히 맞는 행이 먼저입니다.\n"
+              "- id는 후보에 적힌 그대로 씁니다. why에는 맨 앞 행을 고른 이유 한 문장.\n"
+              f"질문: {question}\n후보:\n{lines}")
+    out, _info = gpt("ledger_rank", prompt, schema, effort="low")
+    return out["order"], out["why"]
 
 
 WEB_PROMPT = """비용추계 기준정보로 쓸 공식 통계를 웹에서 찾아 주세요.
@@ -155,7 +186,7 @@ WEB_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["hit
 def web_search(q: str, cutoff: str) -> tuple[list[dict], dict]:
     """AI searches the web; code opens every cited page and checks the number is printed there."""
     from backend.nabo_style.ai_pipeline import _official_url, gpt, verify_web
-    found, info = gpt("ledger_web", WEB_PROMPT.format(q=q, cutoff=cutoff), WEB_SCHEMA, web=True)
+    found, info = gpt("ledger_web", WEB_PROMPT.format(q=q, cutoff=cutoff), WEB_SCHEMA, web=True, allow_web=True)
     hits = []
     for h in found["hits"]:
         if not h["url"].startswith("http") or h["value"] <= 0:

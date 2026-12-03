@@ -24,6 +24,8 @@ def _amounts(quote: str) -> set[float]:
     out = numbers(quote)
     for eok, man in re.findall(r"(\d[\d,]*)\s*억\s*(?:(\d[\d,]*)\s*만)?", quote):
         out.add(float(eok.replace(",", "")) * 1e8 + float((man or "0").replace(",", "")) * 1e4)
+    # 감소는 '△23.6%'로 찍는다(NABO 법인세 증감률 전망 등): 부호 붙은 값도 인용문에 있는 값
+    out |= {-float(x.replace(",", "")) for x in re.findall(r"[△▽−-]\s*(\d[\d,]*(?:\.\d+)?)", quote)}
     return out
 
 

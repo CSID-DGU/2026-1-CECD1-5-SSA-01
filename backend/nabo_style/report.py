@@ -1,4 +1,4 @@
-"""비용추계서 초안 (NABO 회답서 체계) — HTML, printable to PDF and openable in Word.
+"""비용추계서 초안 (NABO 회답서 체계) — HTML, downloaded as HWPX or PDF.
 
 Layout follows NABO estimates: 머리표(의안번호·의뢰인·회답일·추계번호) → Ⅰ. 비용추계 결과
 (❑ 요약문 + [표 1] 연도별, 단위 백만원) → Ⅱ. 재정수반요인 → Ⅲ. 비용추계의 전제와 상세내역
@@ -74,11 +74,15 @@ def _value(v, unit: str) -> str:
     if isinstance(v, dict) and "national" in v:
         return f"국가 {v['national']:.0%} · 지방자치단체 {v['local']:.0%}"
     if isinstance(v, dict):
+        if (unit or "").startswith("원") and any(isinstance(x, (int, float)) and abs(x) >= 1e8 for x in v.values()):
+            return ", ".join(f"{k}년 {_won_text(abs(x))}{unit[1:]}" for k, x in v.items())  # 2026년 2조원
         return ", ".join(f"{k}년 {x:,.0f}" for k, x in v.items()) + f" {unit}"
-    if isinstance(v, list):
-        return " ~ ".join(f"{x:,.0f}" for x in v) + f" {unit}"
+    if isinstance(v, list):  # 하한 ~ 상한 (각각 연도별 값일 수도 있다)
+        return " ~ ".join(_value(x, "").strip() if isinstance(x, dict) else f"{x:,.0f}" for x in v) + f" {unit}"
     if isinstance(v, float) and abs(v) < 1:
         return f"{v:.2%}"
+    if isinstance(v, (int, float)) and abs(v) >= 1e8 and (unit or "").startswith("원"):  # 2조원 · 52억 8,100만원/년
+        return _won_text(abs(v)) + unit[1:]
     return f"{abs(v):,.0f} {unit}" if isinstance(v, (int, float)) else f"{v} {unit}"
 
 
@@ -88,7 +92,7 @@ def _josa(word: str, pair: str = "은는") -> str:
     ch = (word.rstrip(" )]」") or " ")[-1]
     code = ord(ch) - 0xAC00
     if not 0 <= code <= 11171:
-        batchim = ch.isdigit() and ch in "013678"
+        batchim = ch.isdigit() and ch in "013678"  # '%'(퍼센트)·영문 약어 등은 받침 없음
     else:
         batchim = code % 28 != 0
     if pair == "으로":
@@ -130,10 +134,12 @@ def build(case: dict, state: dict) -> str:
     scen = list(case["scenarios"].items())
     main_name, main = scen[0]
     years = sorted(main["by_year"])
-    span = f"{years[0]}년" if len(years) == 1 else f"{years[0]}년부터 {years[-1]}년까지 {len(years)}년간"
+    # 추계할 요인이 모두 기준 자료·입력 대기라 금액이 아직 없는 실행: '0원으로 추계됨' 대신 미산출로 쓴다
+    pending = not years or all(not sc["total"] for _, sc in scen)
+    span = (f"{years[0]}년" if len(years) == 1 else f"{years[0]}년부터 {years[-1]}년까지 {len(years)}년간") if years else ""
     groups = [g for g in design.get("groups", []) if g["sign"] > 0]
     amount = groups[0] if groups else (design.get("groups") or [None])[0]
-    single = "(단년도 추계)" if len(years) == 1 else f"(연평균 {_won_text(main['total'] / len(years))})"
+    single = "(단년도 추계)" if len(years) == 1 else f"(연평균 {_won_text(main['total'] / len(years))})" if years else ""
     if len(scen) > 1 and scen[1][0] == "상한":
         total_txt = f"{_won_text(main['total'])}(하한) ~ {_won_text(scen[1][1]['total'])}(상한)"
     elif len(scen) > 1:  # 선례처럼 시나리오1·2 (2207363: 4,064억원~5,119억원)
@@ -143,10 +149,13 @@ def build(case: dict, state: dict) -> str:
         total_txt = f"총 {_won_text(main['total'])}{single}" if len(years) > 1 else f"{_won_text(main['total'])}{single}"
     if amount:
         per = "매월 " if amount["times_per_year"] == 12 else ""
-        lead = (f"{kind}에 따라 지급대상자에게 1인당 {per}{_amount_words(amount)}을 지급할 경우 추가재정소요는 "
+        words = _amount_words(amount)
+        lead = (f"{kind}에 따라 지급대상자에게 1인당 {per}{words}{_josa(words, '을를')} 지급할 경우 추가재정소요는 "
                 f"{span} {total_txt}으로 추계됨")
     else:  # 위원회·총액형: 인원 × 1인당 지급액이 아닌 비용
         lead = f"{kind}에 따른 추가재정소요는 {span} {total_txt}으로 추계됨"
+    if pending:
+        lead = f"{kind}에 따른 추가재정소요는 기준 금액 자료를 확보하지 못해 아직 산출하지 못함(자료 확보 후 산출)"
     split = main.get("national"), main.get("local")
     revenue = main.get("revenue") or 0
     tax_only = revenue > 0 and abs(main["total"] - revenue) < 1
@@ -162,8 +171,10 @@ def build(case: dict, state: dict) -> str:
     tax_cards = [s for s in case["sources"] if (s.get("grade") or "").startswith("세수 효과") and isinstance(s.get("value"), dict)]
     missing = (case.get("ai") or {}).get("missing_factors") or []
     lead_more = "".join(  # 추계하기로 했지만 기준 자료가 없어 금액에 못 넣은 요인: 숨기지 않고 밝힌다
-        f"<p class='d'>◦ {E(m['clause_id'])}({E(m['title'])})은 기준 자료(감면 실적 등)를 확보하지 못해 이번 추계 금액에 포함하지 못함"
-        f" — 자료를 받아 반영하면 {'재정수입 감소' if revenue > 0 else '추가재정소요'}는 제시된 금액보다 커질 수 있음</p>" for m in missing)
+        f"<p class='d'>◦ {E(m['clause_id'])}({E(m['title'])}){_josa(m['clause_id'])} 기준 자료({'감면 실적' if revenue > 0 else '단가·수량'} 등)를 확보하지 못해 "
+        + ("금액을 산출하지 못함</p>" if pending else "이번 추계 금액에 포함하지 못함"
+           f" — 자료를 받아 반영하면 {'재정수입 감소' if revenue > 0 else '추가재정소요'}는 제시된 금액보다 커질 수 있음</p>")
+        for m in missing)
 
     # Ⅰ [표 1]
     head = "".join(f"<th>{y}</th>" for y in years) + ("<th>합계</th>" if len(years) > 1 else "")
@@ -204,6 +215,9 @@ def build(case: dict, state: dict) -> str:
             cells = "".join(f"<td>{_mil(main['by_year'][y] * r)}</td>" for y in years)
             tot = f"<td>{_mil(main['total'] * r)}</td>" if len(years) > 1 else ""
             rows.append(f"<tr class='sub'><th>{label}({r:.0%})</th>{cells}{tot}</tr>")
+    if pending:
+        head, rows = "<th>금액</th>", ["<tr><th>추가재정소요</th><td class='c'>자료 확보 후 산출</td></tr>"]
+    period = (years[0] + ("" if len(years) == 1 else "~" + years[-1]) + "년") if years else "자료 확보 후 산출"
 
     # Ⅱ 재정수반요인
     factors = (case.get("reply") or {}).get("factors", [])
@@ -309,22 +323,20 @@ def build(case: dict, state: dict) -> str:
     review += [f"<li>{E(n['name'])}: 사용자 입력 필요 — {E(n['reason'])}</li>" for n in case["ai"]["needs_input"] if not n.get("done")]
 
     today = time.strftime("%Y. %-m. %-d.")
-    draft_no = f"AI-{case['ai'].get('run_id', 'draft')}"
     foot = "".join(f"<li>{E(n)}</li>" for n in notes)
     return f"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
 <title>{E(title)} 비용추계서(초안)</title>
 <style>
 {STYLE}</style></head><body>
-<div class="bar"><a href="?format=hwpx">한글로 받기(.hwpx)</a><a href="?format=doc">Word로 받기(.doc)</a><button onclick="window.print()">PDF로 저장 / 인쇄</button></div>
+<div class="bar"><a href="?format=hwpx">HWPX로 받기</a><a href="?format=pdf">PDF로 받기</a></div>
 <table class="meta"><tr><th>의안번호</th><td>{E(case['bill']['no'])}</td><th>의뢰인</th><td>{E((case['bill'].get('proposer') or '').split(' 등')[0].split(' 외')[0])}</td></tr>
-<tr><th>작성일</th><td>{today}</td><th>추계번호</th><td>{E(draft_no)}</td></tr></table>
+<tr><th>작성일</th><td>{today}</td><th>추계번호</th><td></td></tr></table>
 <h1>{E(title)}</h1><p class="sub-t">【비용추계서(초안)】</p>
-<p class="draft">자동 생성 초안입니다. 모든 숫자는 의안 원문·기준정보 원장·원문을 확인한 자료에서만 왔으며, 담당자 검토 후 확정해야 합니다.</p>
 
 <h2>Ⅰ. 비용추계 결과</h2>
 <p class="q">❑ {E(lead)}</p>{lead_more}
 {f"<p class='d'>◦ (국비) {_won_text(split[0])} · (지방비) {_won_text(split[1])}</p>" if split[1] and revenue <= 0 else ""}
-<div class="cap"><span>[표 1] {kind}에 따른 {'재정수입 변화' if tax_only else '추가재정소요'}: {years[0]}{'' if len(years) == 1 else '~' + years[-1]}년</span><span>(단위: {unit})</span></div>
+<div class="cap"><span>[표 1] {kind}에 따른 {'재정수입 변화' if tax_only else '추가재정소요'}: {period}</span><span>(단위: {unit})</span></div>
 <table class="num"><thead><tr><th>구분</th>{head}</tr></thead><tbody>{''.join(rows)}</tbody></table>
 <p class="note">{"주: 세수 효과는 징수 기준이며, 감면 실적 추이에 대한 가정을 바탕으로 한 것으로 납세자의 행태 변화는 고려하지 않음" if tax_only else "주: 본 추계 결과는 지급대상자 수 및 1인당 지급금액에 대한 가정을 바탕으로 작성한 것으로, 실제 지급대상자 수 및 지급금액에 따라 재정소요액은 달라질 수 있음" if amount else "주: 본 추계 결과는 기준 금액·수량·비율 등에 대한 가정을 바탕으로 작성한 것으로, 실제 재정소요액은 달라질 수 있음"}</p>
 
@@ -343,7 +355,7 @@ def build(case: dict, state: dict) -> str:
 <h2>Ⅳ. 검토 필요 사항</h2>
 {'<ul>' + ''.join(review) + '</ul>' if review else '<p>자동 검증에서 확인이 필요한 항목이 없음</p>'}
 <ol class="foot">{foot}</ol>
-<p class="note">작성: 비용추계 자동화 시스템 (조문 분석·근거 선택 AI {E(state.get('model', ''))}, 계산·검증 코드) · 검토자: ________</p>
+<p class="note">작성: 비용추계 자동화 시스템 (조문 분석·근거 선택 AI, 계산·검증 코드) · 검토자: ________</p>
 </body></html>"""
 
 
@@ -371,13 +383,12 @@ def _page(title: str, sub: str, body: str, run_id: str, model: str, bill: dict) 
 <title>{E(title)} {E(sub)}(초안)</title>
 <style>
 {STYLE}</style></head><body>
-<div class="bar"><a href="?format=hwpx">한글로 받기(.hwpx)</a><a href="?format=doc">Word로 받기(.doc)</a><button onclick="window.print()">PDF로 저장 / 인쇄</button></div>
+<div class="bar"><a href="?format=hwpx">HWPX로 받기</a><a href="?format=pdf">PDF로 받기</a></div>
 <table class="meta"><tr><th>의안번호</th><td>{E(bill['no'])}</td><th>의뢰인</th><td>{E(proposer)}</td></tr>
-<tr><th>작성일</th><td>{today}</td><th>추계번호</th><td>AI-{E(run_id)}</td></tr></table>
+<tr><th>작성일</th><td>{today}</td><th>추계번호</th><td></td></tr></table>
 <h1>{E(title)}</h1><p class="sub-t">【{E(sub)}(초안)】</p>
-<p class="draft">자동 생성 초안입니다. 재정수반요인과 판단 근거를 담당자가 검토한 뒤 확정해야 합니다.</p>
 {body}
-<p class="note">작성: 비용추계 자동화 시스템 (재정수반요인 판단 AI {E(model)}, 인용 대조·회답 유형 결정 코드) · 검토자: ________</p>
+<p class="note">작성: 비용추계 자동화 시스템 (재정수반요인 판단 AI, 인용 대조·회답 유형 결정 코드) · 검토자: ________</p>
 </body></html>"""
 
 

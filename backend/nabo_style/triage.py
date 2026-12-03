@@ -115,9 +115,12 @@ PROMPT = """당신은 국회예산정책처 비용추계 담당자입니다. 아
   반면 새로 생기는 평가·점검·실태조사·심사(예: 갱신허가 때 시설·인력·운영실태 평가), 위원회 운영, 연구용역,
   시스템 구축, 건수를 셀 수 있는 통지·송달은 금액이 작아도 지출증가입니다.
 - 정부·공공기관도 내는 부담금·보험료·사용료가 오르면 공공부문 부담분은 지출증가입니다(민간부담만이 아님).
-- 벌칙·형벌(징역·벌금)과 그에 딸린 몰수·추징은 재정수반요인이 아닙니다(수입 요인으로도 적지 않음).
-- 과태료·부담금·수수료 신설·인상은 effect=수입증가로 적고 decision을 정하세요(부과 건수를 예측할 수 없으면 3호).
-  국회예산정책처는 같은 법안에 지출 요인이 있으면 순 재정부담을 보려고 이런 수입 요인도 재정수반요인 표에 함께 적습니다.
+- 벌칙·형벌(징역·벌금)의 신설·상향·문구 정비와 그에 딸린 몰수·추징은 재정수반요인이 아닙니다(수입 요인으로도 적지 않음).
+  다만 벌금·과태료 조항을 삭제·폐지하거나 금액(상한)을 낮춰 세외수입이 줄면 수입감소로 적습니다(건수를 예측할 수 없으면 3호).
+- 과태료·과징금·부담금·수수료 신설·인상은 effect=수입증가로 적습니다. 재정수입의 증가는 「의안의 비용추계 등에 관한 규칙」
+  제2조에 따라 비용추계 대상이 아니라 금액을 내지 않습니다(decision='추계'로 두면 표에 '미대상(재정수입의 증가)'로 적힘,
+  부과 건수를 예측할 수 없다는 사유로 적으려면 3호).
+  국회예산정책처는 같은 법안에 지출 요인이 있으면 이런 수입 요인도 재정수반요인 표에 '×'로 함께 적습니다.
   수입 요인만 있는 법안은 재정수반요인이 없는 것으로 봅니다.
 - 정부 출연금·보조금으로 운영되는 기관(한국소비자원 등 준정부기관)의 새 업무 비용은 지출증가로 봅니다.
   자체 수입으로 운영하는 공기업의 의무는 국고 지원을 정한 경우만 지출증가입니다.
@@ -174,7 +177,8 @@ PROMPT = """당신은 국회예산정책처 비용추계 담당자입니다. 아
      · 기존 제도와 겹쳐 순증분을 구분할 수 없으면 3호(예: 기존 정보통신망이 있는데 새 통합시스템 구축)
   4) 계산할 단가 근거(유사사례·공식 통계·실적)가 있나? 있으면 추계, 없으면 3호.
 - 아래 '후보 조문'은 코드가 찾은 것입니다. 후보마다 factors에 한 항목씩 빠짐없이 적으세요(clause_id에 그 조 번호 포함).
-  재정수반요인이 아니면 effect를 재정영향없음·민간부담·수입증가 중 하나로, decision을 '추계', reason_type을 '해당없음'으로 둡니다.
+  재정수반요인이 아니면 effect를 재정영향없음·민간부담 중 하나로, decision을 '추계', reason_type을 '해당없음'으로 둡니다.
+  과태료·부담금 같은 수입증가는 아래 수입 요인 지침대로 decision(대개 3호)과 사유를 적습니다 — 회답 유형은 지출 요인만으로 정해집니다.
   · 책무·노력·시책 마련 규정은 아래 '유형별 판단 가이드'의 책무 조항 가이드를 따릅니다(금액은 내지 않고, 표 기재는 소관위 관행).
   · 특례(예비타당성조사 면제, 재산 평가·양여 특례 등)도 재정수반요인으로 적고 대개 3호입니다.
   · 후보에 없는 조문도 재정수반요인이면 추가하세요(적용예외에서 국가·공공기관을 빼는 문구 수정 등).
@@ -350,6 +354,60 @@ def _cases(t: dict, clause_id: str) -> list[dict]:
     return [c for a in dict.fromkeys(arts) for c in found.get(a, [])]
 
 
+def ask_rows(rows: list[dict]) -> list[dict]:
+    """방법 결정이 적은 부처 자료 요청(추계 보류 요인). 3호는 받아도 계산할 수 없다는 판정이라 요청이 없다."""
+    return [dict(clause_id=r["clause_id"], title=r["title"], decision=r["decision"], **r["ask"])
+            for r in rows if r.get("ask") and r["decision"] != "3호"]
+
+
+def tentative(rows: list[dict]) -> str:
+    """추계 보류(부처 자료 요청) 요인이 있으면 회답 유형은 자료를 받기 전의 잠정 판정이다.
+    핵심 값이 끝내 안 오면 그 요인은 3호가 되고, 추계 요인이 모두 자료 대기면 회답 유형(비용추계서)까지 바뀔 수 있다."""
+    asked = [r["clause_id"] for r in rows if r.get("ask") and r["decision"] == "추계" and not r.get("revenue")]
+    if not asked:
+        return ""
+    estimate = [r for r in rows if r["decision"] == "추계" and not r.get("revenue")]
+    whole = bool(estimate) and all(r.get("ask") for r in estimate)
+    return (f"부처 자료를 받기 전의 잠정 판정이에요. {', '.join(asked)}은(는) 핵심 값이 부처 자료라 추계를 보류했습니다 — "
+            "자료가 오면 추계, 부처도 값을 낼 수 없으면 3호."
+            + (" 추계 요인이 모두 부처 자료에 달려 있어, 자료가 오지 않으면 회답 유형이 미첨부 사유서(3호)로 바뀝니다." if whole else ""))
+
+
+REVENUE_UP = "재정수입의 증가 — 「의안의 비용추계 등에 관한 규칙」 제2조에 따라 비용추계 대상이 아님"
+
+
+def revenue_not_estimated(d: dict | None) -> dict | None:
+    """과태료·과징금·부담금 신설·인상(세외수입 증가)은 금액을 추계하지 않는다. 국회예산정책처는 지출 요인이 있는 법안의 표에
+    '× 미대상(재정수입의 증가)'(가끔 '× 추계 곤란')로 적고 금액에 넣지 않는다(「법안비용추계 이해와 실제」 443쪽, 정답지 표기 대조).
+    2026-12-02 전 실행은 이를 '추계'로 두어 계산 단계에서 빠진 요인(일부 미산출)으로 보였다."""
+    rows = (d or {}).get("factors") or []
+    if not any(r.get("revenue") and _fee_up(r) for r in rows):
+        return d
+    rows = [dict(r, decision="미대상", reason_type="해당없음", reason=REVENUE_UP) if r.get("revenue") and _fee_up(r) else r for r in rows]
+    return dict(d, factors=rows)
+
+
+def _fee_up(f: dict) -> bool:
+    """세외수입(과태료·과징금·부담금·수수료)의 증가를 '추계'로 둔 요인. 조세 증가는 국회예산정책처가 세수 효과를 추계하므로
+    (탄소세 신설 정답 +278.7조) 여기서 빼지 않는다 — 유형은 AI가 판정한 cost_type."""
+    return f.get("decision") == "추계" and f.get("cost_type") == "세외수입"
+
+
+def settle(d: dict | None) -> dict | None:
+    """저장된 옛 판정에 바뀐 일반 규칙을 적용한다(AI 호출 없음): 3호에는 자료 요청이 없고, 수입 증가는 추계하지 않는다."""
+    return revenue_not_estimated(without_three_asks(d))
+
+
+def without_three_asks(d: dict | None) -> dict | None:
+    """2026-12-02 전 실행은 3호에도 '추계한다면 받을 자료'를 붙였다 — 3호와 요청은 함께 설 수 없으므로 화면에 낼 때 뺀다
+    (받으면 계산되는 요인은 추계 보류로 따로 판정한다)."""
+    rows = (d or {}).get("factors") or []
+    if not any(r.get("ask") and r.get("decision") == "3호" for r in rows):
+        return d
+    rows = [{k: v for k, v in r.items() if k != "ask"} if r.get("decision") == "3호" else r for r in rows]
+    return dict(d, factors=rows, asks=ask_rows(rows), tentative=tentative(rows))
+
+
 def decide(t: dict) -> dict:
     """Combine per-factor judgements into the reply type, exactly as the 2023 forms prescribe."""
     fiscal = [f for f in t["factors"] if f["effect"] in FISCAL]
@@ -363,14 +421,15 @@ def decide(t: dict) -> dict:
                          agency_data=f.get("agency_data", False), practice=f.get("practice"),
                          precedent=f.get("precedent"), ai_judgement=f.get("ai_judgement"),
                          cases=_cases(t, f["clause_id"]),
-                         **{k: f[k] for k in ("first_decision", "method_why") if k in f}))
+                         **{k: f[k] for k in ("first_decision", "method_why", "ask") if k in f and not (k == "ask" and d == "3호")}))
     if rows:  # NABO also lists revenue increases (과태료 등) when the bill has spending factors: net burden
         for f in t["factors"]:
             if f["effect"] == "수입증가" and not PENAL.search(f"{f['title']}{f['content']}"):
                 rows.append(dict(clause_id=f["clause_id"], title=f["title"], content=f["content"], quote=f["quote"],
                                  mandatory=f["mandatory"], nature=f["nature"], existing_program=f["existing_program"],
-                                 cost_type=f["cost_type"], decision="3호" if f["decision"] == "추계" and not f["reason"]
-                                 else f["decision"], reason_type=f["reason_type"], reason=f["reason"] or
+                                 cost_type=f["cost_type"], decision="미대상" if _fee_up(f) else f["decision"],
+                                 reason_type="해당없음" if _fee_up(f) else f["reason_type"],
+                                 reason=REVENUE_UP if _fee_up(f) else f["reason"] or
                                  "부과 건수와 금액을 예측할 수 없어 재정수입 증가 규모를 추계하기 어려움",
                                  explain=f.get("explain", ""),
                                  agency_data=f.get("agency_data", False), practice=f.get("practice"),
@@ -385,18 +444,20 @@ def decide(t: dict) -> dict:
         kind = "재정수반없음"
     elif all(r["decision"] == "기존사업명문화" for r in rows if not r.get("revenue")):
         kind = "참고사항"
-    elif any(r["decision"] == "추계" for r in rows):
+    elif any(r["decision"] == "추계" and not r.get("revenue") for r in rows):  # 과태료 등 수입 요인만 '추계'면 지출 쪽은 모두 미추계 — 사유서
         kind = "비용추계서"
     else:
         kind = "미첨부사유서"
     estimate = [r for r in rows if r["decision"] == "추계"]
     return dict(kind=kind, label=REPLY_TYPES[kind], factors=rows, others=others, precedents=t.get("precedents", []),
-                lessons=t.get("lessons", []), current_law=t.get("current_law"),
+                lessons=t.get("lessons", []), current_law=t.get("current_law"), law_warning=t.get("law_warning", ""),
                 partial=kind == "비용추계서" and len(estimate) < len(rows),
                 calculators=sorted({r["cost_type"] for r in estimate}),
                 grounds=sorted({r["decision"] for r in rows if r["decision"] in ("1호", "2호", "3호")}),
                 revenue_up=any(f["effect"] == "수입증가" for f in t["factors"]),
                 needs_agency=[r["clause_id"] for r in rows if r["agency_data"]],
+                asks=ask_rows(rows),
+                tentative=tentative(rows),
                 unjudged=[f"{c['article']}({c['title'] or c['kind']})" for c in t.get("unjudged", [])],
                 followed=[r["clause_id"] for r in rows if r["ai_judgement"]])
 
@@ -413,7 +474,8 @@ def run(bill_no: str, cutoff: str, raw: str, operative: str, bill_name: str = ""
     from backend.nabo_style.ai_pipeline import gpt
     from backend.nabo_style import companion, current_law, factor_candidates, guidebook, guides, why_index
     cands = factor_candidates.candidates(operative)
-    law = current_law.for_bill(bill_name, cutoff)
+    law, law_status = current_law.lookup(bill_name, cutoff)
+    arts = factor_candidates.amended_articles(operative)  # 후보(글자 패턴)가 비어도 고치는 조의 현행 전문은 싣는다
     cases = precedents.find(operative, cutoff, bill_no, bill_name=bill_name, raw=raw) if PRECEDENTS else []
     lessons = precedents.lessons_for(operative, cutoff, bill_no)
     similar = precedents.similar_clauses(cands, cutoff, bill_no, bill_name=bill_name)  # 조문별 근거 자료(판정은 옮기지 않음)
@@ -437,7 +499,7 @@ def run(bill_no: str, cutoff: str, raw: str, operative: str, bill_name: str = ""
                            lessons=precedents.lessons_block(lessons),
                            candidates=factor_candidates.prompt_block(cands),
                            guides=guide_text if guide_text is not None else guides.prompt_block(operative, cands, committee, bill_no),
-                           current_law=current_law.prompt_block(law, cands))
+                           current_law=current_law.prompt_block(law, cands, law_status, arts))
     prompt += companion.prompt_block(raw, cutoff, bill_no)
     schema = SCHEMA
     if guidebook.ON:  # 판정과 함께 '확인할 사실'을 적게 한다 — 없으면 사실 확인 단계가 돌지 않는다
@@ -459,7 +521,9 @@ def run(bill_no: str, cutoff: str, raw: str, operative: str, bill_name: str = ""
     t["guide_picks"] = picks
     if why_index.ON:
         t["why_picks"] = why_picks
-    t["current_law"] = law and dict(law=law["law"], effective=law["effective"], related={
+    t["current_law_status"] = law_status
+    t["law_warning"] = current_law.warning(bill_name, law_status)
+    t["current_law"] = law and dict(law=law["law"], effective=law["effective"], amended=current_law.amended(law, arts), related={
         c["article"]: [dict(article=a["article"], title=a["title"], text=a["text"][:300])
                        for a in current_law.related(law, c)] for c in cands})
     flat = re.sub(r"\s+", "", operative)

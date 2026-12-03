@@ -209,6 +209,12 @@ class RevenueFactorTests(unittest.TestCase):
         self.assertIn("안 제229조", [r["clause_id"] for r in with_spending["factors"]])
         self.assertEqual(decide(triage(fine))["kind"], "재정수반없음")
 
+    def test_fine_marked_estimate_does_not_make_an_estimate_reply(self):
+        fine = factor(clause_id="안 제147조", title="과태료", effect="수입증가", decision="추계",
+                      reason_type="해당없음", reason="과태료 부과로 수입이 늘 수 있음")
+        d = decide(triage(factor(decision="3호", reason_type="재량규정·수요불확실", reason="지원 규모를 추정하기 곤란함"), fine))
+        self.assertEqual(d["kind"], "미첨부사유서")
+
 
 
 class PenaltyRevenueTests(unittest.TestCase):

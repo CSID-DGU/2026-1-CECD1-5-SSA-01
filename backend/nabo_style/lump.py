@@ -38,7 +38,8 @@ SCHEMA = _obj({
         "ledger_id": S, "source": S, "quote": S, "url": S, "published_at": S,
         "study": {"type": "string", "enum": list(STUDY)},
         "analogs": {"type": "array", "items": _obj({"name": S, "amount_won": N, "ledger_id": S, "source": S, "quote": S,
-                                                    "url": S, "published_at": S, "why_similar": S})},
+                                                    "url": S, "published_at": S, "spent_year": {"type": "integer"},
+                                                    "why_similar": S})},
         "quantity": N, "quantity_why": S, "ratio": N, "ratio_why": S,
         "multipliers": {"type": "array", "items": _obj({
             "name": S, "value": N, "unit": S, "base_year": {"type": "integer"}, "growth_rate": N, "growth_why": S,
@@ -73,7 +74,8 @@ PROMPT = """당신은 국회예산정책처 비용추계 담당자입니다. 아
   코드가 개정안 − 현행으로 뺍니다(예: 위원장 1·상임위원 4·비상임 4 − 위원장 1·상임위원 1·비상임 7). 1인당 금액이 인원에 따라
   달라지는 항목(비상임위원 경비 총액 ÷ 인원)도 이렇게 두 줄로. 순수 신설·연장처럼 현행 비용이 없는 항목은 side="증가분".
   side가 개정안·현행이면 side_quote에 그 인원·비율·기간이 적힌 의안 문장(신·구조문 대비표의 개정안 또는 현행 쪽)을 그대로
-  옮기세요. 증가분이면 "".
+  옮기세요. 대비표가 줄표로 줄인 현행 값(바뀌지 않는 항의 정원·상한·기간)은 아래 '현행 … 중 이 의안이 고치는 조' 전문의
+  문장을 옮깁니다. 증가분이면 "".
 - 기준 금액을 찾는 순서: 아래 '기준정보 원장 후보' → 웹 → 부처 자료 요청. 원장 후보에 같은 기구·사업의 금액(과거 집행액·예산,
   보수 단가, 임차료·시설공사비·집기 단가 등)이 있으면 ledger_id에 그 행 id를 넣고 amount_won은 그 행의 값을 원 단위로
   환산해 쓰세요(백만원이면 ×1,000,000). source·quote·published_at은 그 행의 원출처·인용·공개일을 그대로 옮깁니다.
@@ -81,7 +83,8 @@ PROMPT = """당신은 국회예산정책처 비용추계 담당자입니다. 아
 - 같은 기능의 과거 집행액·예산은 대개 부처만 압니다. 공개 자료로 못 찾으면 amount_won=0, agency_data=true로 두세요
   — '부처 자료 요청'으로 남고, 값이 들어오면 다시 계산합니다. 공개 통계·공개 추계서에 있는 값을 요청으로 돌리지 마세요.
 - amount_won>0이면 source(기관·문서명), quote(숫자가 적힌 문장 그대로), published_at(YYYY-MM-DD, 발의일 {cutoff} 이전),
-  가능하면 url을 쓰세요. amount_year는 그 금액의 기준연도.
+  가능하면 url을 쓰세요. amount_year는 그 금액의 기준연도. 그 금액이 앞선 추계서가 인용한 부처 제출 실적(징수·집행 실적 등)이면
+  agency_data=true로 둡니다 — 금액은 그대로 반영되고 '부처 확인 필요(최신 실적으로 갱신)'로 표시됩니다(부처가 실적을 고쳐 낸 사례가 있음).
 - quantity: 증원 인원·품목 수·기구 수처럼 곱할 수량(없으면 1). ratio: 세입 비율·지원율 차이처럼 곱할 비율(없으면 1).
 - multipliers: 산식이 '대상 인원 × 이용 횟수 × 단가'처럼 여러 칸의 곱이면, 단가(amount_won) 말고 나머지 칸을 하나씩 적습니다
   (없으면 빈 배열). 칸마다 name, value(기준연도 값), unit, base_year(그 값의 기준연도), growth_rate(그 칸만 해마다 느는 율 —
@@ -121,12 +124,18 @@ PROMPT = """당신은 국회예산정책처 비용추계 담당자입니다. 아
     주기가 법에 없으면 5년에 한 번으로 보고 years에 첫해 한 해만. 주기가 있으면 그 주기대로.
   · 그 밖의 항목은 "해당없음"이고 analogs는 [].
   analogs 각각에 근거를 반드시 적습니다: 원장 후보면 ledger_id와 그 행 금액(원), 아니면 source·quote(금액이 적힌 문장)·url·
-  published_at(발의일 이전). why_similar에 왜 가장 비슷한지(같은 부처·같은 종류의 계획·같은 분야 조사). 
+  published_at(발의일 이전). spent_year에 그 사례 금액이 쓰인 사업연도(인용 문장·사례표에 적힌 연도, 예: '연구 2,700만원(2020년)' → 2020;
+  원장 행이면 0으로 두면 행의 기준연도를 씀; 정말 모르면 0). why_similar에 왜 가장 비슷한지(같은 부처·같은 종류의 계획·같은 분야 조사). 
   비슷함의 순서: ① 계획·조사의 내용 분야가 같은 것(교육 계획이면 교육 분야 기본계획 용역, 복지 조사면 복지 분야 실태조사)
   ② 그다음이 같은 소관 부처 ③ 선례 의안이 쓴 사례는 분야·부처가 이 의안과 같을 때만 그대로 따릅니다. 선례가 다른 부처 용역을
   썼고 후보에 이 의안과 같은 분야의 용역이 있으면 같은 분야 것을 고르세요. 같은 분야 사례가 정한 건수보다 적으면 분야가 다른
   사례로 채우지 말고 있는 건수만 넣습니다(1건이어도 됨).
-  amount_won은 코드가 analogs 평균으로 덮어쓰고, 평균값은 첫해 금액으로 그대로 씁니다(물가를 다시 붙이지 않음).
+  예외: 같은 제도를 다룬 앞선 의안(같은 주제 선례) 회답들이 같은 사례 묶음을 되풀이해 썼으면(2건 이상) 그 묶음은 부처가 제출한
+  사례라서, 분야가 달라도 그 묶음 그대로(같은 사례, 같은 평균) 씁니다 — 국회예산정책처는 같은 주제 앞선 회답 10건이 쓴 두 사례
+  평균을 다음 회답에도 그대로 썼다. 이때 analogs에는 그 선례가 인용한 사례를 source·quote로 넣고 why_similar에 '같은 주제 선례 묶음'이라고 적습니다.
+  amount_won은 코드가 analogs 평균으로 덮어씁니다. 평균의 기준연도는 사례의 마지막 연도(원장 행의 기준연도)이고, 2025년 하반기
+  이후 회답 대부분(22건 중 19건)은 그 해부터 계상 연도까지 물가를 붙였습니다 — 기본은 growth=물가. 가장 비슷한 선례가 평균을
+  물가 없이 그대로 썼으면 growth=동결로 두고 why에 그 선례를 적습니다.
   영역·분야를 나눠 따로 조사하라고 본문이 나열하면 quantity = 영역 수.
 - side_costs: 추계하는 요인마다 아래 딸린 비용 3가지를 하나씩 검토해 적습니다 — 정보시스템 구축·유지, 사무공간(임차·시설공사),
   집기·자산취득. 필요하면 included=true로 두고 items에 별도 항목(일회성은 첫해만, 시스템 유지비는 무상 하자보수 1년 뒤부터)을 만드세요.
@@ -186,9 +195,24 @@ def prompt(bill_no: str, cutoff: str, factors: list[dict], operative: str, twins
 
 
 def _row_numbers(row: dict) -> list[float]:
-    v = row.get("value")
-    vals = v.values() if isinstance(v, dict) else [v]
-    return [float(x) for x in vals if isinstance(x, (int, float))]
+    """행 값의 숫자 전부 — 연도별·항목별로 중첩된 값({"요율(%)": {"2027": 11.749, …}})도 펼친다."""
+    def walk(v):
+        if isinstance(v, bool):
+            return []
+        if isinstance(v, (int, float)):
+            return [float(v)]
+        if isinstance(v, dict):
+            return [x for y in v.values() for x in walk(y)]
+        if isinstance(v, (list, tuple)):
+            return [x for y in v for x in walk(y)]
+        return []
+    return walk(row.get("value"))
+
+
+def _pct_keys(v) -> bool:
+    if isinstance(v, dict):
+        return any("%" in str(k) or "율" in str(k) or "비중" in str(k) or _pct_keys(x) for k, x in v.items())
+    return isinstance(v, (list, tuple)) and any(_pct_keys(x) for x in v)
 
 
 def _in_row(row: dict, won: float) -> bool:
@@ -197,17 +221,20 @@ def _in_row(row: dict, won: float) -> bool:
 
 
 def _in_row_mult(row: dict, v: float) -> bool:
-    """곱하는 칸 값이 원장 행의 숫자와 같은지 — 비율 칸은 % 행(72.1)을 소수(0.721)로 넣어도 같은 값으로 본다."""
+    """곱하는 칸 값이 원장 행의 숫자와 같은지 — 비율 칸은 % 행(72.1)을 소수(0.721)로 넣어도 같은 값으로 본다.
+    100%를 넘는 비중(인건비 대비 기본경비 102.8% → 1.028)도 같다."""
     if _in_row(row, v):
         return True
-    pct = "%" in (row.get("unit") or "") or "율" in (row.get("name") or "")
-    return pct and 0 < v <= 1 and any(abs(x / 100 - v) <= max(1e-6, v * 0.005) for x in _row_numbers(row))
+    pct = "%" in (row.get("unit") or "") or "율" in (row.get("name") or "") or "비중" in (row.get("name") or "") \
+        or _pct_keys(row.get("value"))
+    return pct and 0 < v <= 10 and any(abs(x / 100 - v) <= max(1e-6, v * 0.005) for x in _row_numbers(row))
 
 
 def _base_text(it: dict) -> str:
     """카드 설명 첫 줄: 세수 효과는 세법 추계서처럼 '기준 감면액 127억원(2024년)', 지출은 원 단위 그대로."""
-    if not it.get("revenue"):
-        return f"{it['amount_won']:,.0f}원"
+    if not it.get("revenue"):  # 1억원 이상은 본문 표기(2조원 · 52억 8,100만원) — 13자리 숫자는 읽히지 않는다
+        from backend.nabo_style.report import _won_text
+        return _won_text(it["amount_won"]) if it["amount_won"] >= 1e8 else f"{it['amount_won']:,.0f}원"
     eok = it["amount_won"] / 1e8
     return f"기준 감면액 {eok:,.1f}억원({it['amount_year']}년)" if eok < 10 else f"기준 감면액 {eok:,.0f}억원({it['amount_year']}년)"
 
@@ -244,7 +271,7 @@ def check(ans: dict, factors: list[dict], cutoff: str, rows: dict | None = None,
             if len(_flat(q)) < 4:
                 out.append(f"{tag}: side={side}이면 side_quote에 그 인원·비율·기간이 적힌 의안 문장이 필요")
             elif operative and _flat(q) not in _flat(operative):
-                out.append(f"{tag}: side_quote가 의안 원문에 없음(대비표 문장을 그대로)")
+                out.append(f"{tag}: side_quote가 의안 원문에 없음(대비표 문장이나 현행 조문 전문의 문장을 그대로)")
         lid, gid = (it.get("ledger_id") or "").strip(), (it.get("growth_ledger_id") or "").strip()
         if lid:
             if lid not in rows:
@@ -338,11 +365,16 @@ def salvage(ans: dict, problems: list[str], factors: list[dict], cutoff: str, ro
     남은 설계가 검증을 통과하면 (설계, 뺀 항목 이름들), 항목에 걸리지 않은 문제가 남으면 None."""
     tag = lambda it: f"{it['factor']} {it['name']}"
     bad = [it for it in ans["items"] if any(p.startswith(tag(it) + ":") or p.startswith(tag(it) + " ·") for p in problems)]
+    # 개정안·현행 항목은 한 요인 안에서 서로 빼서 차이를 낸다: 한쪽 성분만 빠지면 부호가 뒤집히므로(2217209: 고소득 구간
+    # 개정안 정액분만 빠져 세수 감소가 증가로 계산됨) 걸린 요인의 개정안·현행 항목은 모두 함께 뺀다
+    paired = {it["factor"] for it in bad if (it.get("side") or "증가분") != "증가분"}
+    bad += [it for it in ans["items"] if it["factor"] in paired and (it.get("side") or "증가분") != "증가분" and it not in bad]
     if not bad or len(bad) == len(ans["items"]):
         return None
     out = dict(ans, items=[it for it in ans["items"] if it not in bad], not_estimated=list(ans.get("not_estimated") or []))
     for it in bad:
-        why = next(p for p in problems if p.startswith(tag(it)))
+        why = next((p for p in problems if p.startswith(tag(it))),
+                   tag(it) + ": 같은 요인의 개정안·현행 성분이 검증을 못 넘어 차이를 낼 수 없음")
         out["not_estimated"].append(dict(item=f"{it['factor']} {it.get('body_id', '')} {it['name']}".replace("  ", " "),
                                          reason=f"근거 검증을 통과하지 못해 미산출 — 분석관 확인 필요({why[len(tag(it)):].lstrip(' :·')})"))
     if check(out, factors, cutoff, rows, operative, bodies=bodies):
@@ -363,7 +395,9 @@ def _check_studies(ans: dict, rows: dict, cutoff: str, exact: bool = True) -> li
         if exact and len(an) != need:
             out.append(f"{tag}: {it['study']}은 가장 비슷한 사례 {need}건의 평균을 씁니다 — analogs {len(an)}건")
         elif not exact and not 1 <= len(an) <= 5:
-            out.append(f"{tag}: {it['study']}은 사례 1~5건(가이드북 절의 방법대로) — analogs {len(an)}건")
+            out.append(f"{tag}: {it['study']}은 사례 1~5건(가이드북 절의 방법대로) — analogs {len(an)}건"
+                       + (" · 같은 분야 사례가 없어 그 조사의 과거 집행액(부처 자료)을 기준으로 삼을 거면 study를 '해당없음'으로 두고 "
+                          "값은 부처 자료 요청(0)으로 남깁니다" if not an else ""))
         for a in an:
             lid = (a.get("ledger_id") or "").strip()
             if a["amount_won"] <= 0:
@@ -388,21 +422,63 @@ def _check_studies(ans: dict, rows: dict, cutoff: str, exact: bool = True) -> li
     return out
 
 
-def apply_studies(ans: dict) -> None:
-    """After check: a study item's amount is the plain average of its analogs, taken as the first-year amount."""
+def apply_studies(ans: dict, rows: dict | None = None) -> None:
+    """After check: a study item's amount is the plain average of its analogs. Its base year is the latest case year
+    (NABO: '평균금액을 2023년 발생금액으로 가정하고 물가 적용'): a ledger row's price year, else the spending year the AI
+    read from the quote (spent_year), else for an analog quoted from a document the year it was published (the amount
+    cannot be newer than its source). An analog with neither keeps
+    the first payment year, so growth=물가 adds nothing it cannot date."""
+    rows = rows or {}
     for it in ans["items"]:
         an = [a for a in it.get("analogs") or [] if a["amount_won"] > 0]
         if STUDY.get(it.get("study") or "해당없음") and an:
             it["amount_won"] = sum(a["amount_won"] for a in an) / len(an)
-            it["amount_year"] = min(it["years"]) if it["years"] else it["amount_year"]
+            # 원장 후보 행은 사례 단가의 가격 기준연도를 reference_year로 싣는다(ledger.analog_rows)
+            def _year(a: dict):
+                r = rows.get((a.get("ledger_id") or "").strip()) or {}
+                y = r.get("price_year") or r.get("reference_year")
+                if isinstance(y, int):
+                    return y
+                if isinstance(a.get("spent_year"), int) and 1990 < a["spent_year"] < 2100:
+                    return a["spent_year"]  # 사례표의 사업연도(AI가 인용 문장에서 읽음)
+                m = re.match(r"(\d{4})-", a.get("published_at") or "")
+                return int(m.group(1)) if m and not (a.get("ledger_id") or "").strip() else None
+            dated = [_year(a) for a in an]
+            first = min(it["years"]) if it["years"] else it["amount_year"]
+            it["amount_year"] = min(max(dated), first) if all(isinstance(y, int) for y in dated) else first
             it["source"] = " / ".join(f"{a['name']} {a['amount_won'] / 1e6:,.0f}백만원({a.get('source') or a.get('ledger_id')})" for a in an)
             it["quote"] = f"유사 {len(an)}건 평균: " + " · ".join(a["why_similar"] for a in an)
             it["published_at"] = max((a.get("published_at") or "") for a in an) or it["published_at"]
 
 
+_BIG = {"조": 1e12, "억": 1e8, "만": 1e4}
+_SMALL = {"천": 1e3, "백": 1e2}
+
+
+def korean_amounts(text: str) -> list[float]:
+    """Amounts written with Korean units, spaces removed: '1조1,291억' → 1.1291e12, '1천575만' → 1.575e7, '3억5천만' → 3.5e8.
+    천·백 multiply inside a 만·억·조 group; a run must start with a digit."""
+    out = []
+    for run in re.finditer(r"\d[\d,]*(?:\.\d+)?[조억천백만](?:(?:\d[\d,]*(?:\.\d+)?)?[조억천백만])*", text):
+        total = group = 0.0
+        for num, unit in re.findall(r"(\d[\d,]*(?:\.\d+)?)?([조억천백만])", run.group(0)):
+            v = float(num.replace(",", "")) if num else None
+            if unit in _SMALL:
+                group += (1 if v is None else v) * _SMALL[unit]
+            else:
+                total += (group + (v or 0)) * _BIG[unit]
+                group = 0.0
+        out.append(total + group)
+    return out
+
+
 def _number_in(quote: str, won: float) -> bool:
     """The quoted sentence shows the amount in some unit (원·천원·백만원·억원·만원)."""
     flat = quote.replace(" ", "")
+    near = lambda v: abs(v - won) <= max(1, won * 0.005)
+    # 한글 단위가 섞인 금액: '1 조 1,291억원', '10.6조원', '3억 2,000만원'(2200134), '1천 575만원'·'2천만원'(2217209 법 조문 상수)
+    if any(near(v) for v in korean_amounts(flat)):
+        return True
     # 표 칸은 공백으로 나뉜다('52 4,315'): 공백을 지우면 옆 칸 숫자와 붙으므로 칸 단위 숫자도 함께 본다
     tokens = re.findall(r"\d[\d,]*(?:\.\d+)?", quote) + re.findall(r"\d[\d,]*(?:\.\d+)?", flat)
     for scale in (1, 1e3, 1e4, 1e6, 1e8):
@@ -492,6 +568,11 @@ def compute(ans: dict, factors: list[dict], bill_no: str, cutoff: str) -> dict:
                                  title=f.get("title", "")))
             continue
         values, note = _grow(it, cutoff, bill_no)
+        if it.get("agency_data"):  # 앞선 추계서가 인용한 부처 실적을 옮긴 기준 금액: 반영하되 최신 실적 확인을 요청한다
+            f = by_factor.get(it["factor"], {})
+            requests.append(dict(item=f"{it['name']} 기준 금액 {_base_text(it)}({it['amount_year']}년)", who=it["factor"],
+                                 why=f"부처 자료(또는 그 값을 쓴 선례)에서 가져온 값으로 계산함 — 최신 실적 확인: {it['source']}",
+                                 kind="부처 확인 필요(값은 반영됨)", sign=1, title=f.get("title", "")))
         sign = SIDES.get(it.get("side") or "증가분", 1)
         mults = it.get("multipliers") or []
         values = {y: v * sign * _mult(mults, int(y)) for y, v in values.items()}
