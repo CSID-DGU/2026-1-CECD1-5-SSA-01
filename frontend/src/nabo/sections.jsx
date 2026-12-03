@@ -71,7 +71,7 @@ export function EvidenceTable({ data, pdf, onPick }) {
 export function Dates({ data, onPick }) {
   return (
     <>
-      <p className="nb-lead">각 값이 공개된 날이에요. 발의일({data.cutoff}) 이후 공개된 자료는 사용하지 않아요.</p>
+      <p className="nb-lead">각 값이 공개된 날이다. 발의일({data.cutoff}) 이후 공개된 자료는 쓰지 않는다.</p>
       <Timeline sources={data.sources} cutoff={data.cutoff} onPick={onPick} />
     </>
   )
@@ -143,7 +143,7 @@ export function Compare({ data }) {
   const nabo = Object.entries(a.scenarios)[0]
   return (
     <>
-      <p className="nb-lead">국회예산정책처가 이후에 회답한 추계서와 비교한 결과예요. 이 값은 추계 과정에 쓰이지 않았어요.</p>
+      <p className="nb-lead">국회예산정책처가 나중에 회답한 추계서와 비교한 결과다. 이 값은 추계 과정에 쓰지 않았다.</p>
       <ResultBars rows={[
         { label: '이 시스템', value: main.total, cls: 'ours', err: pct(a.error_pct) },
         { label: `국회예산정책처 (${nabo[0]})`, value: nabo[1], cls: 'nabo', err: '공식 추계' },

@@ -1,38 +1,56 @@
 import { useEffect, useState } from 'react'
 import { ValueView } from './parts.jsx'
 import { FactorTable, ReplyBadge } from './reply.jsx'
+import { tone } from './util.js'
 
+// 화면에 보이는 단계(뒤쪽 세부 단계 여러 개를 한 단계로 묶는다). w = 진행률 몫(합 100), sec = 보통 걸리는 시간
 const STEPS = [
-  { key: 'read', title: '문서 읽기', who: '코드', desc: 'PDF 텍스트 · 의안번호 · 발의일(= 자료 사용 기준일)' },
-  { key: 'triage', title: '회답 유형 판정', who: 'AI + 코드', desc: '재정수반요인 · 추계 여부 · 미첨부 근거(1·2·3호) → 코드가 인용 대조 후 유형 결정' },
-  { key: 'clauses', title: '조문 분석', who: 'AI', desc: '지급대상 · 지급액 · 지급연도 설계 → 코드가 인용·금액을 원문 대조' },
-  { key: 'search', title: '기준정보 원장 검색', who: '코드 + AI', desc: '코드가 후보를 꺼내고(발의일 이전 공개 · 이 의안 정답 제외) · 맞는 행이 없으면 AI가 검색어를 바꿔 한 번 더 · 그래도 없을 때만 웹' },
-  { key: 'pick', title: '근거 선택', who: 'AI', desc: '후보 중 조문 범위·기준시점이 맞는 행 선택' },
-  { key: 'web', title: '웹 검색 · 원문 확인', who: 'AI + 코드', desc: '원장에 없는 값만 · 코드가 원문을 직접 열어 숫자 확인' },
-  { key: 'lump', title: '총액형 설계', who: 'AI + 코드', desc: '과거 집행액 · 재원 비율 · 보수표 · 현행 총소요 → 코드가 출처·공개일·인용 숫자 확인' },
-  { key: 'calc', title: '검증 · 계산', who: '코드', desc: '공개일 · 단위 · 합계 점검 후 산식 계산' },
+  { key: 'read', keys: ['read'], w: 3, sec: 10, title: '문서 읽기', doing: '의안 원문을 읽는다' },
+  { key: 'triage', keys: ['triage', 'inquiry', 'method', 'precedent', 'cash_basis'], w: 35, sec: 90, title: '비용추계 유형 판정', doing: '재정수반요인을 찾고 회답 유형(비용추계서·미첨부 사유서·미대상)을 판정한다' },
+  { key: 'clauses', keys: ['clauses'], w: 15, sec: 60, title: '조문 분석', doing: '조문에서 대상과 금액을 정리한다' },
+  { key: 'design', keys: ['lump', 'committee', 'practice'], w: 20, sec: 90, title: '산식 설계', doing: '산식을 설계한다' },
+  { key: 'search', keys: ['search', 'pick', 'web'], w: 15, sec: 40, title: '통계 확인', doing: '산식에 넣을 값과 통계를 찾는다' },
+  { key: 'calc', keys: ['calc'], w: 7, sec: 20, title: '검증 · 계산', doing: '값을 검증하고 계산한다' },
+  { key: 'draft', keys: ['draft'], w: 5, sec: 10, title: '초안 생성', doing: '비용추계서 초안을 만든다' },
 ]
 
-function stepState(events, key) {
-  const mine = events.filter((e) => e.step === key)
+function stepState(events, step) {
+  const mine = events.filter((e) => step.keys.includes(e.step))
   if (!mine.length) return { status: 'wait', events: [] }
   return { status: mine[mine.length - 1].status, events: mine, last: mine[mine.length - 1] }
+}
+
+// 단계마다 상태: 마지막 기록이 있는 단계만 '진행 중', 다음 단계로 넘어갔는데 기록이 없으면 '건너뜀',
+// 끝난 실행의 초안은 항상 만들어져 있다
+function statuses(events, running) {
+  const raw = STEPS.map((s) => stepState(events, s))
+  const lastIdx = raw.reduce((m, st, i) => (st.status !== 'wait' ? i : m), -1)
+  const last = events[events.length - 1]
+  const cur = running && last ? STEPS.findIndex((s) => s.keys.includes(last.step)) : -1
+  return raw.map((st, i) => {
+    if (st.status === 'running' && i !== cur) return { ...st, status: 'done' }
+    if (st.status !== 'wait') return st
+    if (STEPS[i].key === 'draft' && !running && events.length) return { ...st, status: 'done' }
+    if (i < lastIdx || (!running && events.length)) return { ...st, status: 'skip' }
+    return st
+  })
 }
 
 function dataOf(state, step) {
   return state.events.findLast((e) => e.step === step && e.data)?.data
 }
 
-function StepDetail({ stepKey, state, all }) {
-  const d = dataOf(state, stepKey)
+function StepDetail({ stepKey, state }) {
   const problems = state.events.find((e) => e.data?.problems)?.data.problems
+  const retry = problems?.length > 0 && (
+    <div className="ai-retry"><b>검증에서 되돌려 다시 쓰게 한 답 {problems.length}건</b><ul>{problems.map((p) => <li key={p}>{p}</li>)}</ul></div>
+  )
+  const d = dataOf(state, stepKey)
   if (stepKey === 'triage' && d?.decision) {
     return (
       <div className="ai-detail">
-        <p><ReplyBadge kind={d.decision.kind} /> {d.triage.summary}</p>
-        {problems?.length > 0 && (
-          <div className="ai-retry"><b>코드 검증에서 되돌린 답 {problems.length}건</b><ul>{problems.map((p) => <li key={p}>{p}</li>)}</ul></div>
-        )}
+        <p><ReplyBadge kind={d.decision.kind} /> {tone(d.triage.summary)}</p>
+        {retry}
         <FactorTable reply={d.decision} />
       </div>
     )
@@ -41,22 +59,16 @@ function StepDetail({ stepKey, state, all }) {
     const g = d.design
     return (
       <div className="ai-detail">
-        <p>{g.summary}</p>
-        {problems?.length > 0 && (
-          <div className="ai-retry">
-            <b>코드 검증에서 되돌린 답 {problems.length}건</b>
-            <ul>{problems.map((p) => <li key={p}>{p}</li>)}</ul>
-          </div>
-        )}
+        <p>{tone(g.summary)}</p>
+        {retry}
         <table className="ai-table">
-          <thead><tr><th>대상 그룹</th><th>지급액</th><th>근거 조문</th><th>원장 검색어</th></tr></thead>
+          <thead><tr><th>대상 그룹</th><th>지급액</th><th>근거 조문</th></tr></thead>
           <tbody>
             {g.groups.map((x) => (
               <tr key={x.name}>
                 <td><b className={x.sign < 0 ? 'neg' : 'pos'}>{x.sign < 0 ? '− ' : '+ '}{x.name}</b><small>{x.who}</small></td>
                 <td>{x.amount_min_won.toLocaleString()}{x.amount_max_won !== x.amount_min_won && ` ~ ${x.amount_max_won.toLocaleString()}`}원{x.pay_months > 0 ? ` × ${x.pay_months}개월분 1회` : x.times_per_year > 1 && ` × 연 ${x.times_per_year}회`}</td>
                 <td>{x.amount_clause_id}</td>
-                <td>{x.search_queries.map((q) => <span key={q} className="ai-q">{q}</span>)}</td>
               </tr>
             ))}
           </tbody>
@@ -65,67 +77,62 @@ function StepDetail({ stepKey, state, all }) {
       </div>
     )
   }
-  if (stepKey === 'search' && d?.found) {
-    const picks = dataOf(stepState(all, 'pick'), 'pick')?.picks?.groups ?? []
-    return (
-      <div className="ai-detail ai-cands">
-        {Object.entries(d.found).map(([name, f]) => {
-          const chosen = picks.find((p) => p.name === name)?.ledger_id
-          return (
-            <div key={name}>
-              <h4>{name} <span className="nb-muted">후보 {f.people.length}개</span></h4>
-              {f.people.length === 0 && <p className="nb-muted">원장에 이 집단의 자료가 없어요.</p>}
-              <ul>
-                {f.people.slice(0, 6).map((r) => (
-                  <li key={r.id} className={r.id === chosen ? 'chosen' : ''}>
-                    {r.id === chosen && <span className="ai-pick">AI 선택</span>}
-                    <b>{r.label ?? r.name.replace(/^[a-z0-9_:.]+\s*—\s*/, '')}</b>
-                    <span className="ai-cand-val"><ValueView value={r.value} unit={r.unit_ko ?? (r.unit === 'person' ? '명' : r.unit)} /></span>
-                    <small>{[r.publisher || r.source.split(' ')[0], r.as_of_ko && `${r.as_of_ko} 기준`, `공개 ${r.published_at}`].filter(Boolean).join(' · ')}</small>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )
-        })}
-      </div>
-    )
-  }
-  if (stepKey === 'pick' && d?.picks) {
+  if (stepKey === 'search') {
+    const found = dataOf(state, 'search')?.found
+    const hits = dataOf(state, 'web')?.hits
+    if (!found && !hits) return null
+    const picks = dataOf(state, 'pick')?.picks?.groups ?? []
     return (
       <div className="ai-detail">
-        <ul className="ai-picks">
-          {d.picks.groups.map((p) => (
-            <li key={p.name} className={p.ledger_id ? 'ok' : 'empty'}>
-              <b>{p.name}</b>
-              <code>{p.ledger_id || '선택 안 함 → 웹 검색으로'}</code>
-              <p>{p.why}</p>
-              {p.caveat && <p className="nb-note">⚠ {p.caveat}</p>}
-            </li>
-          ))}
-          {d.picks.split?.ledger_id && (
-            <li className="ok"><b>국가·지자체 분담</b><code>{d.picks.split.ledger_id}</code><p>{d.picks.split.why}</p></li>
-          )}
-        </ul>
-      </div>
-    )
-  }
-  if (stepKey === 'web' && d?.hits) {
-    return (
-      <div className="ai-detail">
-        {problems?.length > 0 && (
-          <div className="ai-retry"><b>코드 검증에서 되돌린 답</b><ul>{problems.map((p) => <li key={p}>{p}</li>)}</ul></div>
+        {found && (
+          <div className="ai-cands">
+            {Object.entries(found).map(([name, f]) => {
+              const chosen = picks.find((p) => p.name === name)?.ledger_id
+              return (
+                <div key={name}>
+                  <h4>{name}</h4>
+                  {f.people.length === 0 && <p className="nb-muted">원장에 이 자료가 없다.</p>}
+                  <ul>
+                    {f.people.slice(0, 6).map((r) => (
+                      <li key={r.id} className={r.id === chosen ? 'chosen' : ''}>
+                        {r.id === chosen && <span className="ai-pick">사용</span>}
+                        <b>{r.label ?? r.name.replace(/^[a-z0-9_:.]+\s*—\s*/, '')}</b>
+                        <span className="ai-cand-val"><ValueView value={r.value} unit={r.unit_ko ?? (r.unit === 'person' ? '명' : r.unit)} /></span>
+                        <small>{[r.publisher || r.source.split(' ')[0], r.as_of_ko && `${r.as_of_ko} 기준`].filter(Boolean).join(' · ')}</small>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )
+            })}
+          </div>
         )}
-        {d.searches?.length > 0 && <p className="nb-muted">AI 검색어: {d.searches.filter(Boolean).map((q) => <span key={q} className="ai-q">{q}</span>)}</p>}
+        {hits && (
+          <ul className="ai-picks">
+            {Object.values(hits).map((h) => (
+              <li key={h.name} className={h.verified ? 'ok' : 'warn'}>
+                <b>{h.name}</b>
+                <span className="ai-num">{h.value.toLocaleString()} {h.unit}</span>
+                <p>{h.publisher} 「{h.document}」</p>
+                {h.quote && <blockquote className="nb-quote">“{h.quote}”</blockquote>}
+                <a className="nb-link" href={h.url} target="_blank" rel="noreferrer">출처 열기 ↗</a>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    )
+  }
+  if (stepKey === 'design') {
+    const items = dataOf(state, 'lump')?.design?.items
+    if (!items?.length) return null
+    return (
+      <div className="ai-detail">
         <ul className="ai-picks">
-          {Object.values(d.hits).map((h) => (
-            <li key={h.name} className={h.verified ? 'ok' : 'warn'}>
-              <b>{h.name}</b>
-              <span className="ai-num">{h.value.toLocaleString()} {h.unit}</span>
-              <p>{h.publisher} 「{h.document}」 · 기준 {h.as_of} · 공개 {h.published_at}</p>
-              {h.quote && <blockquote className="nb-quote">“{h.quote}”</blockquote>}
-              <p className={h.verified ? 'nb-ok' : 'nb-warn'}>{h.verified ? '✓ ' : '⚠ '}코드 검증: {h.verify_note}</p>
-              <a className="nb-link" href={h.url} target="_blank" rel="noreferrer">원문 열기 ↗</a>
+          {items.map((it) => (
+            <li key={it.name} className={it.amount_won ? 'ok' : 'empty'}>
+              <b>{it.name}</b>
+              <p>{it.amount_won ? `${Math.round(it.amount_won).toLocaleString()}원` : '부처 자료 요청'}{it.basis ? ` · ${it.basis}` : ''}</p>
             </li>
           ))}
         </ul>
@@ -146,35 +153,28 @@ function StepDetail({ stepKey, state, all }) {
   return null
 }
 
+const HAS_DETAIL = ['triage', 'clauses', 'search', 'design', 'calc']
+
 export function Pipeline({ events, running }) {
-  const [elapsed, setElapsed] = useState(0)
   const [open, setOpen] = useState({})
-  useEffect(() => {
-    if (!running) return undefined
-    const t = setInterval(() => setElapsed((v) => v + 1), 1000)
-    return () => clearInterval(t)
-  }, [running])
+  const sts = statuses(events, running)
   return (
     <ol className="ai-steps">
       {STEPS.map((s, i) => {
-        const st = stepState(events, s.key)
-        const stopped = !running && st.status === 'wait' && events.some((e) => e.step === 'triage' && e.status === 'done')
-          && !events.some((e) => e.step === 'calc')
-        const skipped = (s.key === 'web' && st.status === 'wait' && events.some((e) => e.step === 'calc')) || stopped
-        const isOpen = open[s.key] ?? (st.status === 'done' && ['triage', 'clauses', 'search', 'web', 'calc'].includes(s.key))
+        const st = sts[i]
+        const can = HAS_DETAIL.includes(s.key) && st.status === 'done'
+        const isOpen = can && open[s.key]
         return (
-          <li key={s.key} className={`ai-step ${skipped ? 'skip' : st.status}`}>
-            <div className="ai-step-head" onClick={() => setOpen({ ...open, [s.key]: !isOpen })}>
-              <span className="ai-dot">{st.status === 'done' ? '✓' : st.status === 'error' ? '!' : st.status === 'running' ? '' : skipped ? '–' : i + 1}</span>
+          <li key={s.key} className={`ai-step ${st.status}${isOpen ? ' open' : ''}`}>
+            <div className="ai-step-head" onClick={() => can && setOpen({ ...open, [s.key]: !isOpen })}>
+              <span className="ai-dot">{st.status === 'done' ? '✓' : st.status === 'error' ? '!' : st.status === 'running' ? '' : st.status === 'skip' ? '–' : i + 1}</span>
               <div>
-                <b>{s.title}</b> <span className={`ai-who ${s.who.startsWith('AI') ? 'gpt' : 'code'}`}>{s.who}</span>
-                <p>{stopped ? '회답 유형 판정에서 종료 — 자동 계산 대상이 아님' : skipped ? '원장에서 모든 값을 찾아 웹 검색을 건너뜀' : st.last?.text ?? s.desc}</p>
+                <b>{s.title}</b>{st.status === 'running' && <span className="ai-now">진행 중</span>}
+                {st.status === 'running' && <p>{s.doing}</p>}
               </div>
-              <span className="ai-time">
-                {st.status === 'running' && running ? `${elapsed}초` : st.last ? `${st.last.t}s` : ''}
-              </span>
+              {can && <span className="ai-chev">{isOpen ? '접기' : '자세히'}</span>}
             </div>
-            {isOpen && st.status !== 'wait' && <StepDetail stepKey={s.key} state={st} all={events} />}
+            {isOpen && <StepDetail stepKey={s.key} state={st} />}
           </li>
         )
       })}
@@ -182,43 +182,35 @@ export function Pipeline({ events, running }) {
   )
 }
 
-const TIPS = [
-  'AI는 판단만 해요. 숫자는 법안 원문·원장·코드가 직접 연 웹 원문에서만 와요.',
-  '발의일 이후에 공개된 자료는 코드가 자동으로 막아요.',
-  'AI가 쓴 인용문이 원문에 글자 그대로 없으면 되돌려 보내 다시 쓰게 해요.',
-  '이 의안 자신의 국회예산정책처 추계서 값은 검색 대상에서 빠져요.',
-  '실제 회답의 절반 이상은 비용추계서가 아니라 미첨부 사유서이거나 사유서가 필요 없는 의안이에요.',
-  '웹에서 찾은 숫자는 코드가 그 페이지를 직접 열어 숫자가 있는지 확인해요.',
-]
-
-export function Progress({ events, label }) {
-  const [elapsed, setElapsed] = useState(0)
+export function Progress({ events, label, started }) {
+  // 경과 시간은 추계를 시작한 시각 기준(다른 화면에 갔다 와도 0부터 다시 세지 않게)
+  const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
-    const t = setInterval(() => setElapsed((v) => v + 1), 1000)
+    const t = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(t)
   }, [])
-  const calcStarted = events.some((e) => e.step === 'calc')
-  let score = 0
-  let current = STEPS[0]
-  for (const s of STEPS) {
-    const st = stepState(events, s.key)
-    if (st.status === 'done' || (['web', 'lump'].includes(s.key) && st.status === 'wait' && calcStarted)) score += 1
-    else if (st.status === 'running') { score += 0.4; current = s }
-  }
-  const pctDone = Math.min(99, Math.round((score / STEPS.length) * 100))
-  const last = events[events.length - 1]
+  const elapsed = Math.max(0, Math.floor((now - (started ?? now)) / 1000))
+  const sts = statuses(events, true)
+  // 끝난 단계는 제 몫을 다 채우고, 진행 중인 단계는 걸린 시간만큼 조금씩 차오른다(한 번에 뛰지 않게, 끝나기 전엔 90%까지만)
+  const score = sts.reduce((n, st, i) => {
+    if (st.status === 'done' || st.status === 'skip') return n + STEPS[i].w
+    if (st.status !== 'running') return n
+    const inStep = Math.max(0, elapsed - st.events[0].t)
+    return n + STEPS[i].w * Math.min(0.9, 1 - Math.exp(-inStep / STEPS[i].sec))
+  }, 0)
+  const cur = STEPS[sts.findIndex((st) => st.status === 'running')]
+  const pctDone = Math.min(99, Math.floor(score))
   return (
     <div className="ai-progress" role="status" aria-live="polite">
       <div className="ai-progress-top">
         <span className="ai-spinner" />
         <div>
-          <b>{events.length ? `${current.title} 중` : `${label} 준비 중`}<span className="ai-dots" /></b>
-          <p>{last?.text ?? 'PDF를 서버로 보내는 중'}</p>
+          <b>{cur ? cur.title : events.length ? '다음 단계로 넘어가는 중' : '의안을 올리는 중'}<span className="ai-dots" /></b>
+          <p>{cur ? cur.doing : label}</p>
         </div>
-        <span className="ai-progress-num">{pctDone}%<small>{Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, '0')} 경과 · 판정 1분 · 계산까지 3~5분</small></span>
+        <span className="ai-progress-num">{pctDone}%<small>{Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, '0')} 경과</small></span>
       </div>
       <div className="ai-bar"><i style={{ width: `${Math.max(4, pctDone)}%` }} /></div>
-      <p className="ai-tip">💡 {TIPS[Math.floor(elapsed / 8) % TIPS.length]}</p>
     </div>
   )
 }

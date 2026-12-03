@@ -1,16 +1,24 @@
 import { useEffect, useState } from 'react'
-import { API, GRADE, STATIC, plainValue, won } from './util.js'
+import { API, GRADE, STATIC, compact, num, plainValue, tone, won } from './util.js'
 
 export function ValueView({ value, unit }) {
   const flat = plainValue(value, unit)
   if (flat !== null) return <span className="nb-value">{flat}</span>
+  const entries = Object.entries(value)
+  const money = ['원', '천원', '백만원'].includes(unit)
+  const show = (v) => (typeof v !== 'number' ? String(v) : money ? compact(v, unit) : num(v, unit))
+  const nums = entries.map(([, v]) => v)
+  // 해마다 같은 값이면 한 줄로: '4.4억원 · 2027~2031년 매년'
+  if (entries.length > 1 && nums.every((v) => typeof v === 'number' && v === nums[0]) && entries.every(([k]) => /^\d{4}/.test(k))) {
+    return <span className="nb-value">{show(nums[0])} <small className="nb-muted">· {entries[0][0]}~{entries.at(-1)[0]}년 매년</small></span>
+  }
   return (
     <table className="nb-mini-table">
       <tbody>
-        {Object.entries(value).map(([k, v]) => (
+        {entries.map(([k, v]) => (
           <tr key={k}>
             <th>{k}</th>
-            <td>{typeof v === 'number' ? (Math.abs(v) < 1 && v !== 0 ? `${+(v * 100).toFixed(2)}%` : v.toLocaleString()) : String(v)}</td>
+            <td>{show(v)}</td>
           </tr>
         ))}
       </tbody>
@@ -69,7 +77,7 @@ export function Highlight({ link, label }) {
     <div className="nb-hl">
       <button className="nb-hl-btn" onClick={() => setOpen(!open)}>{open ? '원문 닫기' : `${name}에서 위치 보기`}</button>
       {open && (failed
-        ? <p className="nb-muted">원문 쪽을 불러오지 못했어요.</p>
+        ? <p className="nb-muted">원문 쪽을 불러오지 못했다.</p>
         : <img className="nb-hl-img" src={`${API}${link}`} alt={`${name} — 인용 위치 표시`} onError={() => setFailed(true)} />)}
     </div>
   )
@@ -114,7 +122,7 @@ export function SourceDrawer({ source, cutoff, onClose }) {
             {whyParts(source.why).map(([label, text]) => (
               <section key={label} className={label === '한계' ? 'nb-why-limit' : ''}>
                 <h4>{label}</h4>
-                <p>{text}</p>
+                <p>{tone(text)}</p>
               </section>
             ))}
           </div>
@@ -171,143 +179,5 @@ export function ResultBars({ rows }) {
         </div>
       ))}
     </div>
-  )
-}
-
-function WebHits({ hits, searches, onAdd, added }) {
-  return (
-    <div className="lg-web">
-      <h4>웹에서 찾은 자료 {hits.length}건 <small>코드가 원문 페이지를 직접 열어 숫자를 확인했어요</small></h4>
-      {searches?.length > 0 && <p className="nb-muted">AI 검색어: {searches.map((q) => <span key={q} className="ai-q">{q}</span>)}</p>}
-      {hits.length === 0 && <p>웹에서도 조건에 맞는 공식 자료를 찾지 못했어요.</p>}
-      {hits.map((h) => (
-        <div key={h.url + h.name} className={`lg-row ${h.verified ? (h.official ? 'g-official' : 'g-precedent') : 'g-missing'}`}>
-          <div className="lg-main">
-            <b>{h.name}</b>
-            <span className="lg-val">{h.value.toLocaleString()} {h.unit}</span>
-          </div>
-          <p className="lg-src">
-            <span className={`nb-badge ${h.official ? 'g-official' : 'g-precedent'}`}>{h.official ? '공식 기관' : '언론·기타'}</span>
-            {[`${h.publisher} 「${h.document}」`, h.as_of && `${h.as_of} 기준`, `공개 ${h.published_at}`].filter(Boolean).join(' · ')}
-          </p>
-          <blockquote className="nb-quote">“{h.quote}”</blockquote>
-          <p className={h.verified ? 'nb-ok' : 'nb-warn'}>{h.verified ? '✓' : '⚠'} {h.verify_note}</p>
-          <div className="lg-actions">
-            <a className="nb-link" href={h.url} target="_blank" rel="noreferrer">원문 열기 ↗</a>
-            {added[h.url + h.name]
-              ? <span className="nb-ok">✓ 원장에 추가됨</span>
-              : <button className="sv-btn primary" disabled={!h.verified} title={h.verified ? '' : '원문에서 숫자가 확인된 자료만 추가할 수 있어요'} onClick={() => onAdd(h)}>원장에 추가</button>}
-          </div>
-        </div>
-      ))}
-    </div>
-  )
-}
-
-export function LedgerSearch({ cutoff }) {
-  const [q, setQ] = useState('')
-  const [data, setData] = useState(null)
-  const [web, setWeb] = useState(null)
-  const [busy, setBusy] = useState('')
-  const [open, setOpen] = useState(null)
-  const [added, setAdded] = useState({})
-  const [error, setError] = useState('')
-  const post = (path, body) => fetch(`${API}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then((r) => r.json())
-
-  const webSearch = async () => {
-    setBusy('web')
-    try {
-      const d = await post('/api/nabo/ledger/web', { q, cutoff })
-      if (d.error) throw new Error(d.error)
-      setWeb(d)
-    } catch (e) {
-      setError(String(e.message || e))
-    } finally {
-      setBusy('')
-    }
-  }
-
-  const go = async (mode) => {
-    setError('')
-    setWeb(null)
-    setBusy(mode)
-    try {
-      let d = mode === 'ai' ? await post('/api/nabo/ledger/ai', { q, cutoff })
-        : await fetch(`${API}/api/nabo/ledger?q=${encodeURIComponent(q)}&cutoff=${cutoff}`).then((r) => r.json())
-      if (d.error) throw new Error(d.error)
-      let used = mode
-      if (mode === 'basic' && d.rows.length === 0) {
-        setBusy('ai')
-        d = await post('/api/nabo/ledger/ai', { q, cutoff })
-        used = 'ai'
-      }
-      setData({ ...d, mode: used })
-      setBusy('')
-      if (d.rows.length === 0) await webSearch()
-    } catch (e) {
-      setError(String(e.message || e))
-      setBusy('')
-    }
-  }
-
-  const add = async (h) => {
-    try {
-      const d = await post('/api/nabo/ledger/add', { hit: h })
-      if (d.error) throw new Error(d.error)
-      setAdded({ ...added, [h.url + h.name]: true })
-      setData((cur) => ({ ...(cur ?? { total: 0, how: null, mode: 'basic' }), rows: [d.row, ...(cur?.rows ?? [])] }))
-    } catch (e) {
-      setError(String(e.message || e))
-    }
-  }
-
-  const how = data?.how
-  const label = { basic: '찾는 중…', ai: 'AI가 검색어를 바꿔 찾는 중…', web: 'AI가 웹에서 찾고, 코드가 원문을 확인하는 중… (30초~1분)' }[busy]
-  return (
-    <section className="nb-section">
-      <form className="nb-search" onSubmit={(e) => { e.preventDefault(); go('basic') }}>
-        <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="평소 말로 검색하세요 — 예: 우리나라 인구, 노인 인구, 최저시급, 청년 농업인 수" />
-        <button disabled={!!busy || !q.trim()}>검색</button>
-      </form>
-      <p className="nb-muted">{cutoff} 이전에 공개된 자료만 보여줘요. 원장에 없으면 AI가 검색어를 바꿔 다시 찾고, 그래도 없으면 웹에서 찾아요.</p>
-      {data && data.rows.length > 0 && !web && !busy && (
-        <p className="lg-more-link">찾는 자료가 아닌가요? <button type="button" onClick={webSearch}>웹에서 더 찾기</button></p>
-      )}
-      {busy && <p className="lg-busy"><span className="ai-spinner small" />{label}</p>}
-      {error && <p className="nb-error">{error}</p>}
-      {data && (
-        <div className="nb-ledger">
-          {how && (how.core?.length || how.extra?.length) ? (
-            <p className="lg-how">
-              {data.mode === 'ai' ? 'AI가 이렇게 바꿔 찾았어요: ' : '이렇게 찾았어요: '}
-              {[...(how.core ?? []), ...(how.extra ?? [])].map((w) => <span key={w} className="ai-q">{w}</span>)}
-              {how.why && <small>{how.why}</small>}
-            </p>
-          ) : null}
-          <p className="nb-muted">원장 전체 {data.total.toLocaleString()}행 중 {data.rows.length}건</p>
-          {data.rows.map((r) => (
-            <div className={`lg-row g-${r.grade_key}`} key={r.id} onClick={() => setOpen(open === r.id ? null : r.id)}>
-              <div className="lg-main">
-                <b>{r.name}</b>
-                <span className="lg-val"><ValueView value={r.value} unit={r.unit} /></span>
-              </div>
-              <p className="lg-src">
-                <GradeBadge gradeKey={r.grade_key}>{r.grade}</GradeBadge>
-                {[r.where, r.as_of_ko && `${r.as_of_ko} 기준`, `공개 ${r.published_at}`].filter(Boolean).join(' · ')}
-              </p>
-              {open === r.id && (
-                <div className="lg-more">
-                  <p>{r.provenance}</p>
-                  {r.quote && <blockquote className="nb-quote">“{r.quote}”</blockquote>}
-                  {r.note && <p className="nb-note">⚠ {r.note}</p>}
-                  {r.url && <a className="nb-link" href={r.url} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>원자료 열기 ↗</a>}
-                </div>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
-      {web && <WebHits hits={web.hits} searches={web.how?.searches} onAdd={add} added={added} />}
-    </section>
   )
 }

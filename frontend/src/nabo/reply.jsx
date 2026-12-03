@@ -1,13 +1,15 @@
-import { Pipeline } from './Pipeline.jsx'
-import { API, STATIC, paths, won } from './util.js'
+import { useState } from 'react'
+import { DocView } from './DraftEdit.jsx'
+import { API, STATIC, factorCounts, paths, tone, won } from './util.js'
 
-const TONE = { 비용추계서: 'ok', 미첨부사유서: 'warn', 재정수반없음: 'muted', 참고사항: 'muted', 적용예외: 'muted' }
+const TONE = { 비용추계서: 'blue', 미첨부사유서: 'amber', 재정수반없음: 'muted', 참고사항: 'muted', 적용예외: 'muted' }
 const SHORT = { 비용추계서: '비용추계서', 미첨부사유서: '미첨부 사유서', 재정수반없음: '사유서 불필요', 참고사항: '참고사항 기재', 적용예외: '적용 예외' }
 const GROUND = {
   '1호': '1호 · 연평균 10억원 미만',
   '2호': '2호 · 국가안보·군사기밀',
   '3호': '3호 · 기술적 추계 곤란',
   기존사업명문화: '기존사업 명문화',
+  미대상: '미대상 · 재정수입 증가',
 }
 
 // the bill and NABO's reply to it, so a reviewer can check the precedent before accepting it
@@ -72,42 +74,165 @@ export function ReplyBadge({ kind }) {
   return <span className={`sv-status ${TONE[kind] ?? 'muted'}`}>{SHORT[kind] ?? kind}</span>
 }
 
-export function FactorTable({ reply }) {
-  if (!reply?.factors?.length) return <p className="nb-muted">재정수반요인이 없어요.</p>
+export function BillHead({ bill, children }) {
   return (
-    <div className="nb-evi-wrap">
-      <table className="sv-factors">
-        <thead><tr><th>조·항</th><th>주요내용</th><th>판단</th><th>사유</th></tr></thead>
-        <tbody>
-          {reply.factors.map((f) => (
-            <tr key={f.clause_id + f.title}>
-              <td><b>{f.clause_id}</b><small>{f.title}</small><small>{f.mandatory ? '의무규정' : '재량규정'}</small></td>
-              <td>{f.content}<blockquote className="nb-quote">“{f.quote}”</blockquote></td>
-              <td>
-                <span className={`sv-judge ${f.decision === '추계' ? 'est' : 'no'}`}>{f.decision === '추계' ? '추계' : GROUND[f.decision] ?? f.decision}</span>
-                <small>{f.cost_type}</small>
-                {f.practice && <small title={`발의일 이전 회답 ${f.practice.n}건 · 넓은 분류라 이 조문과 같은 구조라는 보장은 없음`}>참고치: {f.practice.type} 추계율 {Math.round(f.practice.rate * 100)}%</small>}
-                {f.precedent && (f.precedent.partial
-                  ? <span className="sv-flag agency">여러 조 묶음 · 선례는 일부 조문만 해당(적용 안 함)</span>
-                  : f.precedent.agree === false
-                  ? <span className="sv-flag agency">선례 갈림 · 검토 필요</span>
-                  : <span className="sv-flag prec">{LEVEL[f.precedent.level] ?? LEVEL.A} 따름</span>)}
-                {f.agency_data && <span className="sv-flag agency">부처 확인 필요</span>}
-              </td>
-              <td>
-                {f.explain && <p className="nb-explain">{f.explain}</p>}
-                {f.reason}
-                {f.existing_program && <small>기존 사업: {f.existing_program}</small>}
-                {f.precedent && <small>{f.precedent.agree === false ? '최신 선례' : '선례'}: {f.precedent.bill_name}({f.precedent.bill_no}, 회답 {f.precedent.reply_date}) — {f.precedent.decision}{f.ai_judgement ? ` · AI 판단은 ‘${f.ai_judgement}’` : ''} <BillDocs docs={f.precedent} /></small>}
-                {f.precedent?.split?.map((x) => <small key={x.bill_no}>반대 선례: {x.bill_name}({x.bill_no}, 회답 {x.reply_date}) — {x.decision} <BillDocs docs={x} /></small>)}
-                {f.cited?.length > 0 && <small>근거로 든 의안: {f.cited.map((c) => <span key={c.bill_no} className="sv-cited">{c.bill_no} <BillDocs docs={c} /></span>)}</small>}
-                <ClauseCases cases={f.cases} />
-                <GuideRules rules={f.guide} />
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+    <header className="sv-head">
+      <div className="sv-head-text">
+        <p className="sv-crumb"><a href="#/runs">추계 내역</a><span>/</span>{bill.no}</p>
+        <h1>{bill.title || '업로드 의안'}</h1>
+        <p className="sv-meta">{[bill.proposer, bill.propose_date && `발의 ${bill.propose_date}`, bill.committee].filter(Boolean).join(' · ')}</p>
+      </div>
+      <div className="sv-actions">{children}</div>
+    </header>
+  )
+}
+
+// 결과 첫 화면: 회답 유형 옆에 금액·기간 같은 핵심 값만
+export function Verdict({ kind, label, cells = [], note }) {
+  const name = SHORT[kind] ?? kind
+  return (
+    <section className={`sv-verdict tone-${TONE[kind] ?? 'muted'}`}>
+      <div className="sv-verdict-row">
+        <div className="sv-verdict-main">
+          <span className="sv-eyebrow">회답 유형</span>
+          <b>{name}</b>
+          {label && !label.includes(name) && label !== kind && <small>{label}</small>}
+        </div>
+        {cells.filter(Boolean).map((c) => (
+          <div key={c.k} className="sv-verdict-cell">
+            <span className="sv-eyebrow">{c.k}</span>
+            <b className={c.tone ?? ''}>{c.v}</b>
+            {c.sub && <small>{c.sub}</small>}
+            {c.extra}
+          </div>
+        ))}
+      </div>
+      {note && <p className="sv-verdict-note">{tone(note)}</p>}
+    </section>
+  )
+}
+
+// 요약 화면의 단계: 번호 · 제목 · 한 줄 설명 아래에 그 단계 결과
+export function Step({ n, title, lead, children }) {
+  return (
+    <section className="sv-step">
+      <header className="sv-step-head">
+        <span className="sv-step-no">{n}</span>
+        <div><h2>{title}</h2>{lead && <p>{lead}</p>}</div>
+      </header>
+      <div className="sv-step-body">{children}</div>
+    </section>
+  )
+}
+
+export function Tabs({ tabs, tab, setTab }) {
+  return (
+    <nav className="sv-tabs">
+      {tabs.map(([k, label]) => <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{label}</button>)}
+    </nav>
+  )
+}
+
+// 요인 하나의 판정 이름: 부처 자료를 받으면 계산되는 요인은 '추계 보류'(3호에는 요청이 붙지 않는다)
+function judgeLabel(f) {
+  if (f.ask) return f.decision === '추계' ? '추계 보류 · 부처 자료' : '부처 자료 요청'
+  return f.decision === '추계' ? '추계' : GROUND[f.decision] ?? f.decision
+}
+const judgeTone = (f) => (f.ask ? 'ask' : f.decision === '추계' ? 'est' : 'no')
+// AI 설명 끝의 근거 괄호('(같은 조문 선례 … 모두 3호, ○○ 규칙 10건)')는 본문에서 빼고 '자세히'의 근거 줄에 둔다
+const REF = /\s*\([^()]*근거 \d+건[^()]*\)/g
+const TAIL = /\s*\(((?:[^()]|\([^()]*\))*)\)(?=\.?\s*$)/
+const tailRef = (t) => { const m = (t || '').replace(REF, '').match(TAIL); return m && /선례|규칙|\d+건/.test(m[1]) ? m : null }
+const plain = (t) => { const x = (t || '').replace(REF, ''); const m = tailRef(t); return m ? x.replace(TAIL, '') : x }
+const refs = (t) => [...((t || '').match(REF)?.map((x) => x.trim().slice(1, -1)) ?? []), ...(tailRef(t) ? [tailRef(t)[1]] : [])]
+
+// 판정 → 확인할 점 → 부처 자료 요청: 두 결과 화면(추계·판정)이 같은 순서로 보여 준다
+export function Alerts({ reply, extra = [] }) {
+  // 잠정 판정 안내는 부처 자료 요청 카드가 대신 말한다
+  const items = [!reply?.asks?.length && reply?.tentative, reply?.law_warning, reply?.conflict_warning, ...extra].filter(Boolean)
+  if (!items.length) return null
+  return (
+    <div className="sv-alerts">
+      <h3>확인할 점</h3>
+      <ul>{items.map((t) => <li key={t}>{tone(t)}</li>)}</ul>
+    </div>
+  )
+}
+
+export function AskList({ reply }) {
+  const asks = reply?.asks ?? []
+  if (!asks.length) return null
+  const est = reply.factors.filter((f) => f.decision === '추계' && !f.revenue)
+  const whole = est.length > 0 && est.every((f) => f.ask) // 추계 요인이 모두 자료 대기면 회답 유형 자체가 바뀔 수 있다
+  return (
+    <section className="sv-card sv-asks">
+      <h3>부처에서 받아 와야 할 자료 <span className="sv-count">{asks.reduce((n, q) => n + q.items.length, 0)}</span></h3>
+      <p className="sv-sub">받으면 아래 산식으로 계산한다. 부처도 값이 없으면 3호{whole ? '(미첨부 사유서)' : ''}로 회답한다.</p>
+      <ol>
+        {asks.map((q) => (
+          <li key={q.clause_id}>
+            <div className="sv-ask-head"><span className="sv-ministry">{q.ministry}</span><b>{q.clause_id}</b> {q.title}</div>
+            <ul>{q.items.map((it) => <li key={it}>{it}</li>)}</ul>
+            <p className="sv-ask-formula"><span>받으면</span>{q.formula}</p>
+          </li>
+        ))}
+      </ol>
+    </section>
+  )
+}
+
+// 요인을 판정별로 묶는다: 추계 → 추계 보류 → 미첨부 → 대상 아님
+const GROUPS = [
+  ['est', '추계', (f) => !f.ask && f.decision === '추계'],
+  ['ask', '추계 보류 · 부처 자료 대기', (f) => !!f.ask],
+  ['no', '미첨부 (추계 곤란 등)', (f) => ['1호', '2호', '3호'].includes(f.decision)],
+  ['etc', '추계 대상 아님', () => true],
+]
+
+function FactorRow({ f }) {
+  const text = f.explain || f.reason
+  const ref = refs(text)
+  return (
+    <li className="sv-factor">
+      <div className="sv-factor-top">
+        <span className="sv-factor-no">{f.clause_id}</span>
+        <b className="sv-factor-title">{f.title}</b>
+        <span className={`sv-judge ${judgeTone(f)}`}>{judgeLabel(f)}</span>
+      </div>
+      <p className="sv-factor-why">{tone(plain(text))}</p>
+      <details className="sv-factor-more">
+        <summary>자세히</summary>
+        <dl>
+          {ref.length > 0 && <><dt>근거</dt><dd>{ref.join(' · ')}</dd></>}
+          <dt>조문</dt><dd>{f.content}<blockquote className="nb-quote">“{f.quote}”</blockquote></dd>
+          {f.explain && f.reason && <><dt>사유</dt><dd>{f.reason}</dd></>}
+          {f.existing_program && <><dt>기존 사업</dt><dd>{f.existing_program}</dd></>}
+          {f.precedent && <><dt>선례</dt><dd>{f.precedent.bill_name}({f.precedent.bill_no}, 회답 {f.precedent.reply_date}) — {f.precedent.decision} <BillDocs docs={f.precedent} />
+            {f.precedent.split?.map((x) => <small key={x.bill_no}>반대 선례: {x.bill_name}({x.bill_no}) — {x.decision} <BillDocs docs={x} /></small>)}</dd></>}
+        </dl>
+        <ClauseCases cases={f.cases} />
+        <GuideRules rules={f.guide} />
+      </details>
+    </li>
+  )
+}
+
+export function FactorTable({ reply }) {
+  if (!reply?.factors?.length) return <p className="nb-muted">재정수반요인이 없다.</p>
+  const left = [...reply.factors]
+  const groups = GROUPS.map(([key, label, test]) => {
+    const mine = left.filter(test)
+    mine.forEach((f) => left.splice(left.indexOf(f), 1))
+    return [key, label, mine]
+  }).filter(([, , mine]) => mine.length)
+  return (
+    <div className="sv-factor-groups">
+      {groups.map(([key, label, mine]) => (
+        <div key={key} className={`sv-factor-group ${key}`}>
+          <h4><i />{label} <span className="sv-count">{mine.length}</span></h4>
+          <ul className="sv-factor-list">{mine.map((f) => <FactorRow key={f.clause_id + f.title} f={f} />)}</ul>
+        </div>
+      ))}
     </div>
   )
 }
@@ -116,7 +241,7 @@ export function FactorTable({ reply }) {
 export function Support({ support }) {
   if (!support || (!support.bodies?.length && !support.facts?.length && !support.alternatives?.length)) return null
   return (
-    <div className="sv-card wide">
+    <div className="sv-card">
       <h3>판정·방법의 근거</h3>
       {support.bodies?.length > 0 && (
         <div className="nb-evi-wrap">
@@ -128,7 +253,7 @@ export function Support({ support }) {
                   <td><b>{b.name}</b><small>{b.clause_id} · {b.id}</small></td>
                   <td>{b.method}{b.alt && <span className="sv-flag agency">3호·1호 참고(합계 제외)</span>}{b.includes && <small>포함: {b.includes}</small>}</td>
                   <td>{b.payer}</td>
-                  <td>{b.why}</td>
+                  <td>{tone(b.why)}</td>
                 </tr>
               ))}
             </tbody>
@@ -140,8 +265,8 @@ export function Support({ support }) {
           <h4>추계하지 않은 요인을 추계한다면 (참고 금액 · 합계에 넣지 않음)</h4>
           <ul className="sv-plain">
             {support.alternatives.map((a) => (
-              <li key={a.clause_id}><b>{a.clause_id} {a.title}</b> — {a.decision} 판정 · 추계한다면 {won(a.total_won)}
-                <small className="nb-muted"> · {a.reason}</small></li>
+              <li key={a.clause_id}><b>{a.clause_id} {a.title}</b> — {a.decision} 판정 · {a.total_won > 0 ? `추계한다면 ${won(a.total_won)}` : '참고 금액 없음'}
+                <small className="nb-muted"> · {tone(a.reason)}</small></li>
             ))}
           </ul>
         </>
@@ -165,7 +290,6 @@ export function Support({ support }) {
 }
 
 // which precedent decided the factor (replay on 22대 replies: precedents that agree are repeated ~89% of the time)
-const LEVEL = { A: '같은 조문 선례', B: '같은 계열 선례' }
 const KIND = (p) => (p.twin ? '같은 주제 이전 의안' : p.family ? '같은 계열 이전 의안' : '비슷한 조문')
 
 // one entry per precedent bill: closest kind first, every clause decision of that bill under it
@@ -181,8 +305,8 @@ function Precedents({ reply }) {
   const rank = (b) => (b.twin ? 0 : b.family ? 1 : 2)
   bills.sort((a, b) => rank(a) - rank(b))
   return (
-    <details className="sv-card nb-excluded" open>
-      <summary>AI가 참고한 선례 의안 {bills.length}건 (발의일 이전 회답) — 최종 판단 전에 원문을 확인하세요</summary>
+    <details className="sv-card sv-fold">
+      <summary>참고한 선례 의안 <span className="sv-count">{bills.length}</span></summary>
       <ul className="sv-plain sv-prec-list">
         {bills.map((b) => (
           <li key={b.bill_no}>
@@ -205,8 +329,8 @@ function Precedents({ reply }) {
 function Lessons({ reply }) {
   if (!reply?.lessons?.length) return null
   return (
-    <details className="sv-card nb-excluded">
-      <summary>AI에게 보여준 교훈 {reply.lessons.length}개 (전에 틀렸던 비슷한 판단)</summary>
+    <details className="sv-card sv-fold">
+      <summary>전에 틀렸던 비슷한 판단 <span className="sv-count">{reply.lessons.length}</span></summary>
       <ul className="sv-plain">
         {reply.lessons.map((x) => (
           <li key={x.bill_no + x.title}><b>{x.title}</b> — 실제 {x.nabo}, 우리는 {x.ours}. 조건: {x.condition}<small className="nb-muted"> · {x.lesson}</small></li>
@@ -219,21 +343,13 @@ function Lessons({ reply }) {
 function Others({ reply }) {
   if (!reply?.others?.length) return null
   return (
-    <details className="sv-card nb-excluded">
-      <summary>재정수반요인이 아니라고 본 조문 {reply.others.length}개</summary>
+    <details className="sv-card sv-fold">
+      <summary>재정수반요인이 아니라고 본 조문 <span className="sv-count">{reply.others.length}</span></summary>
       <ul className="sv-plain">
         {reply.others.map((o) => <li key={o.clause_id + o.title}><b>{o.clause_id}</b> ({o.effect}) — {o.content}{o.explain && <small className="nb-explain">{o.explain}</small>}<ClauseCases cases={o.cases} /></li>)}
       </ul>
     </details>
   )
-}
-
-const LEAD = {
-  미첨부사유서: '재정수반요인은 있지만 모두 추계하지 않는 사유에 해당해 비용추계서 대신 미첨부 사유서를 작성해요.',
-  재정수반없음: '국가·지방자치단체의 재정지출 순증가나 재정수입 순감소를 가져올 요인이 없어요. 비용추계서·사유서 모두 필요 없어요.',
-  참고사항: '이미 하고 있는 사업에 법적 근거만 마련하는 내용이라 사유서 없이 의안의 ‘참고사항’에 적어요.',
-  적용예외: '재정상 조치와 무관한 의안이라 비용추계 적용 예외예요.',
-  비용추계서: '추계할 재정수반요인이 있어 비용추계서 작성 대상이에요.',
 }
 
 // 22대 근거: 판단마다 가장 비슷한 선례, 위원회 값마다 같은 류의 위원회가 쓴 방식·건수·실제 사례
@@ -244,15 +360,14 @@ export function Basis({ basis }) {
   if (!precedents.length && !practice.length && !cash.length) return null
   const val = (e, v) => (typeof v !== 'number' ? v : e.slot === 'meetings' ? `${v}회` : e.slot === 'price' ? `${v.toLocaleString()}원` : `${v}`)
   return (
-    <div className="sv-card wide">
-      <h3>22대 국회예산정책처 선례 근거</h3>
-      <p className="nb-muted">값과 판단이 22대 회답에서 어떻게 다뤄졌는지 보여 줘요. 추계 결과를 바꾸지는 않아요.</p>
+    <div className="sv-card">
+      <h3>선례 근거 <small>22대 국회예산정책처 회답</small></h3>
       {practice.map((b) => (
         <div key={b.clause_id + b.body_id} className="sv-basis">
           <h4>{b.name} <small>{b.clause_id} · {b.type}{b.local ? ' · 지방' : ''}</small></h4>
           {b.evidence.map((e) => (
             <div key={e.slot} className="sv-basis-row">
-              <p><b>{e.label} {e.value}</b>{e.assumed && <span className="nb-warn"> 가정값 · 확인 필요</span>}{e.rare && <span className="nb-warn"> 22대에서 드묾</span>} — {e.text}</p>
+              <p><b>{e.label} {e.value}</b>{e.assumed && <span className="nb-warn"> 가정값 · 확인 필요</span>}{e.rare && <span className="nb-warn"> 22대에서 드묾</span>} — {tone(e.text)}</p>
               {(e.actual ?? []).length > 0 && (
                 <small>이 위원회의 실제 자료: {e.actual.map((x) => `${x.name} ${x.value}${x.year ? ` (${x.year}년)` : ''} · ${x.source}`).join(' / ')}</small>
               )}
@@ -291,17 +406,17 @@ export function Basis({ basis }) {
         <div key={c.item_id} className="sv-basis">
           <h4>{c.name} <small>{c.clause} · 현금지원{c.decision ? ` · 선례에 따른 처리: ${c.decision}` : ''}{c.strength ? ` · 근거 ${c.strength}` : ''}</small></h4>
           <div className="sv-basis-row">
-            <p>{c.group?.text}</p>
-            {c.strength_why && <small>{c.strength_why}</small>}
-            {c.reason && <small>이유: {c.reason}</small>}
+            <p>{tone(c.group?.text)}</p>
+            {c.strength_why && <small>{tone(c.strength_why)}</small>}
+            {c.reason && <small>이유: {tone(c.reason)}</small>}
             {c.formula && <small>선례의 산식: {c.formula}</small>}
             {c.confirm && <small className="nb-warn">확인할 것: {Array.isArray(c.confirm) ? c.confirm.join(' / ') : c.confirm}</small>}
           </div>
           {(c.picks ?? []).map((p) => (
             <div key={p.bill_no + p.clause} className="sv-basis-row">
               <p><b>{p.bill_name}</b> ({p.bill_no}{p.reply_date ? `, 회답 ${p.reply_date}` : ''}) {p.clause} {p.name} — {p.decision} · {p.closeness}{!p.agrees && <span className="nb-warn"> 이 판정과 다르게 처리</span>}</p>
-              <small>같은 점: {p.same}</small>
-              {p.diff && <small>다른 점: {p.diff}</small>}
+              <small>같은 점: {tone(p.same)}</small>
+              {p.diff && <small>다른 점: {tone(p.diff)}</small>}
               <blockquote className="nb-quote">“{p.quote}”</blockquote>
             </div>
           ))}
@@ -329,8 +444,8 @@ export function Basis({ basis }) {
           {f.picks.map((p) => (
             <div key={p.bill_no + p.row} className="sv-basis-row">
               <p><b>{p.bill_name}</b> ({p.bill_no}{p.reply_date ? `, 회답 ${p.reply_date}` : ''}) {p.row}{!p.agrees && <span className="nb-warn"> 이 판단과 다르게 처리</span>}</p>
-              <small>같은 점: {p.same}</small>
-              {p.diff && <small>다른 점: {p.diff}</small>}
+              <small>같은 점: {tone(p.same)}</small>
+              {p.diff && <small>다른 점: {tone(p.diff)}</small>}
               <blockquote className="nb-quote">“{p.quote}”</blockquote>
             </div>
           ))}
@@ -343,66 +458,51 @@ export function Basis({ basis }) {
 export function TriagePage({ state, runId }) {
   const data = state.case
   const r = data.reply
-  const counts = { 추계: 0, 미추계: 0 }
-  r.factors.forEach((f) => { counts[f.decision === '추계' ? '추계' : '미추계'] += 1 })
   const actual = data.actual
   const match = actual && (actual.label === (r.kind === '비용추계서' || r.kind === '미첨부사유서' ? r.kind : '첨부없음'))
+  const [tab, setTab] = useState('summary')
+  const docName = r.kind === '미첨부사유서' ? '미첨부 사유서 초안' : '판단서'
+  const original = STATIC ? data.bill.link : paths.pdf(runId)
+  const tabs = [['summary', '요약'], ...(STATIC ? [['doc', docName]] : []), ['basis', '근거']]
   return (
     <div className="sv-page">
-      <div className="sv-head">
-        <div>
-          <p className="sv-crumb"><a href="#/runs">추계 내역</a> › {data.bill.no}</p>
-          <h1>{data.bill.title || '업로드 의안'}</h1>
-          <p className="nb-muted">{[data.bill.proposer, `의안번호 ${data.bill.no}`, `발의 ${data.bill.propose_date}`, data.bill.committee].filter(Boolean).join(' · ')}</p>
-        </div>
-        <div className="sv-actions">
-          <ReplyBadge kind={r.kind} />
-          <a className="sv-btn" href={paths.pdf(runId)} target="_blank" rel="noreferrer">의안 원문</a>
-          {!STATIC && <a className="sv-btn" href={`${paths.report(runId)}?format=hwpx`}>한글 받기</a>}
-          {!STATIC && <a className="sv-btn" href={`${paths.report(runId)}?format=doc`}>Word 받기</a>}
-          <a className="sv-btn primary" href={paths.report(runId)} target="_blank" rel="noreferrer">{r.kind === '미첨부사유서' ? '미첨부 사유서 초안' : '판단서'}</a>
-        </div>
-      </div>
+      <BillHead bill={data.bill}>
+        {original && <a className="sv-btn ghost" href={original} target="_blank" rel="noreferrer">의안 원문</a>}
+        {!STATIC && <a className="sv-btn ghost" href={`${paths.report(runId)}?format=hwpx`}>HWPX</a>}
+        {!STATIC && <a className="sv-btn ghost" href={`${paths.report(runId)}?format=pdf`}>PDF</a>}
+        {!STATIC && <a className="sv-btn primary" href={paths.report(runId)} target="_blank" rel="noreferrer">{docName}</a>}
+      </BillHead>
 
-      <div className="sv-kpis">
-        <div className="sv-kpi main"><span>회답 유형</span><b>{SHORT[r.kind]}</b><small>{r.label}</small></div>
-        <div className="sv-kpi"><span>재정수반요인</span><b>{r.factors.length}개</b><small>추계 {counts.추계} · 미추계 {counts.미추계}</small></div>
-        {r.grounds.length > 0 && <div className="sv-kpi"><span>미첨부 근거</span><b>{r.grounds.join(' · ')}</b><small>「의안의 비용추계 등에 관한 규칙」 제3조</small></div>}
-        {actual && (
-          <div className="sv-kpi">
-            <span>실제 회답</span>
-            <b className={match ? 'nb-ok' : 'nb-warn'}>{actual.label}{actual.grounds?.length ? ` (${actual.grounds.join('·')})` : ''}</b>
-            <small>{match ? '판정과 일치' : '판정과 다름'} · 의안정보시스템 기준</small>
-          </div>
-        )}
-      </div>
+      <Verdict kind={r.kind} label={r.label} note={data.summary} cells={[
+        { k: '재정수반요인', v: `${r.factors.length}개`, sub: factorCounts(r) },
+        r.grounds.length > 0 && { k: '미첨부 근거', v: r.grounds.join(' · '), sub: '비용추계 규칙 제3조' },
+        actual && { k: '실제 회답', v: `${actual.label}${actual.grounds?.length ? ` (${actual.grounds.join('·')})` : ''}`, sub: match ? '판정과 일치' : '판정과 다름', tone: match ? 'ok' : 'bad' },
+      ]} />
 
-      <div className="sv-grid">
-        <div className="sv-card wide">
-          <h3>판단 결과</h3>
-          <p className="sv-lead">{LEAD[r.kind]}</p>
-          {data.unsupported && <p className="nb-note">{data.unsupported}</p>}
-          {r.followed?.length > 0 && <p className="nb-muted">같은 법의 같은 조문에 대한 이전 판단이 있어 {r.followed.length}개 요인은 그 판단을 따랐어요(실제 일치율 98%).</p>}
-          {r.unjudged?.length > 0 && <p className="nb-note">코드가 찾은 후보 조문 중 AI가 판단하지 않은 {r.unjudged.length}개 — 검토 필요: {r.unjudged.join(', ')}</p>}
-          {r.needs_agency?.length > 0 && <p className="nb-note">부처 제출자료나 의견이 있어야 확정할 수 있는 요인이 {r.needs_agency.length}개 있어요: {r.needs_agency.join(', ')}</p>}
-          <p className="nb-muted">{data.summary}</p>
+      <Tabs tabs={tabs} tab={tab} setTab={setTab} />
+      {tab === 'summary' && (
+        <div className="sv-stack">
+          <Alerts reply={r} extra={[
+            data.unsupported,
+            r.unjudged?.length && `AI가 판단하지 않은 후보 조문 ${r.unjudged.length}개 — ${r.unjudged.join(', ')}`,
+            !r.asks?.length && r.needs_agency?.length && `부처 자료가 있어야 확정되는 요인 — ${r.needs_agency.join(', ')}`,
+          ]} />
+          <Step n={1} title="요인 판정" lead="조문마다 추계할지, 미첨부(3호 등)로 둘지 정한다.">
+            <section className="sv-card"><FactorTable reply={r} /></section>
+          </Step>
+          {r.asks?.length > 0 && <Step n={2} title="부처 자료 요청" lead="자료를 받으면 계산하고, 부처도 값이 없으면 3호로 회답한다."><AskList reply={r} /></Step>}
         </div>
-        <div className="sv-card wide">
-          <h3>재정수반요인별 판단</h3>
-          <p className="nb-muted">AI가 조문을 읽고 판단했고, 코드가 인용문을 원문과 대조한 뒤 규칙대로 회답 유형을 정했어요.</p>
-          <FactorTable reply={r} />
+      )}
+      {tab === 'doc' && <DocView src={paths.report(runId)} title={docName} />}
+      {tab === 'basis' && (
+        <div className="sv-stack">
+          <Basis basis={data.basis} />
+          <Support support={data.support} />
+          <Precedents reply={r} />
+          <Others reply={r} />
+          <Lessons reply={r} />
         </div>
-        <Basis basis={data.basis} />
-        <Support support={data.support} />
-      </div>
-      <Precedents reply={r} />
-      <Lessons reply={r} />
-      <Others reply={r} />
-      <div className="sv-card">
-        <h3>처리 과정</h3>
-        <p className="nb-muted">모델 {data.ai.model} · {state.created} 실행</p>
-        <Pipeline events={state.events} running={false} />
-      </div>
+      )}
     </div>
   )
 }
